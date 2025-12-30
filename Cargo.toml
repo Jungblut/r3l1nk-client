@@ -1,0 +1,15 @@
+[package]
+name = "r3l1nk-client"
+version = "0.1.0"
+edition = "2021"
+authors = ["Jungblut Robotics"]
+description = "A mesh network client library for robotic communication"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/Jungblut/r3l1nk-client"
+keywords = ["mesh", "networking", "robotics", "communication"]
+categories = ["network-programming", "embedded"]
+
+[dependencies]
+
+[dev-dependencies]
