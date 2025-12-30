@@ -23,7 +23,8 @@ pub struct MockTransport {
     local_address: PeerAddress,
     capabilities: TransportCapabilities,
     rx_channel: Channel<CriticalSectionRawMutex, ReceivedData, CHANNEL_CAPACITY>,
-    registered_peers: embassy_sync::mutex::Mutex<CriticalSectionRawMutex, HeaplessVec<PeerAddress, 20>>,
+    registered_peers:
+        embassy_sync::mutex::Mutex<CriticalSectionRawMutex, HeaplessVec<PeerAddress, 20>>,
     connected: AtomicBool,
 }
 
@@ -40,7 +41,10 @@ impl MockTransport {
     }
 
     /// Create a mock transport with custom capabilities.
-    pub fn with_capabilities(local_address: PeerAddress, capabilities: TransportCapabilities) -> Self {
+    pub fn with_capabilities(
+        local_address: PeerAddress,
+        capabilities: TransportCapabilities,
+    ) -> Self {
         Self {
             local_address,
             capabilities,
@@ -54,9 +58,7 @@ impl MockTransport {
     ///
     /// This is useful for simulating incoming data in tests.
     pub async fn inject_receive(&self, data: ReceivedData) -> Result<()> {
-        self.rx_channel
-            .send(data)
-            .await;
+        self.rx_channel.send(data).await;
         Ok(())
     }
 
@@ -209,4 +211,3 @@ mod tests {
         assert!(result.is_err());
     }
 }
-

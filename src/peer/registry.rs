@@ -128,9 +128,14 @@ impl PeerRegistry {
     /// If the registry is at capacity, the oldest offline peer (by `last_seen`)
     /// will be evicted to make room. Returns an error if the registry is full
     /// and no offline peers are available for eviction.
-    pub async fn upsert(&self, address: PeerAddress, timestamp: u64, rssi: Option<i8>) -> Result<()> {
+    pub async fn upsert(
+        &self,
+        address: PeerAddress,
+        timestamp: u64,
+        rssi: Option<i8>,
+    ) -> Result<()> {
         let mut peers = self.peers.lock().await;
-        
+
         if let Some(peer) = peers.iter_mut().find(|p| p.address == address) {
             peer.mark_active(timestamp, rssi);
         } else {
@@ -254,7 +259,7 @@ impl PeerRegistry {
     pub async fn cleanup_stale(&self, stale_threshold: u64, current_timestamp: u64) -> usize {
         let mut peers = self.peers.lock().await;
         let before_len = peers.len();
-        
+
         peers.retain(|p| {
             if p.state != PeerState::Offline {
                 return true;
@@ -345,7 +350,10 @@ mod tests {
         assert_eq!(peer.state, PeerState::Degraded);
 
         // Record heartbeat - should reset to active
-        registry.record_heartbeat(&addr, 1, 200, Some(10), None).await.unwrap();
+        registry
+            .record_heartbeat(&addr, 1, 200, Some(10), None)
+            .await
+            .unwrap();
 
         let peer = registry.get(&addr).await.unwrap();
         assert_eq!(peer.state, PeerState::Active);
@@ -426,4 +434,3 @@ mod tests {
         assert!(registry.get(&addr4).await.is_some());
     }
 }
-

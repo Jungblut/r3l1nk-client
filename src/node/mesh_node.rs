@@ -12,7 +12,9 @@ use heapless::Vec as HeaplessVec;
 
 use super::config::MeshNodeConfig;
 use crate::error::{Result, SerializationError};
-use crate::message::{Envelope, EnvelopeContent, Fragmenter, MessageId, MessageKind, Reassembler, SystemMessage};
+use crate::message::{
+    Envelope, EnvelopeContent, Fragmenter, MessageId, MessageKind, Reassembler, SystemMessage,
+};
 use crate::peer::{PeerInfo, PeerRegistry};
 use crate::transport::{PeerAddress, ReceivedData, Transport, TransportCapabilities};
 
@@ -100,15 +102,14 @@ impl<T: Transport> MeshNode<T> {
     /// Large messages are automatically fragmented.
     pub async fn broadcast(&self, data: &[u8]) -> Result<MessageId> {
         let message_id = self.next_message_id();
-        let envelopes = self.fragmenter.fragment(
-            self.local_address(),
-            message_id,
-            MessageKind::Data,
-            data,
-        )?;
+        let envelopes =
+            self.fragmenter
+                .fragment(self.local_address(), message_id, MessageKind::Data, data)?;
 
         for envelope in envelopes {
-            let bytes = envelope.to_bytes().ok_or(SerializationError::BufferTooSmall)?;
+            let bytes = envelope
+                .to_bytes()
+                .ok_or(SerializationError::BufferTooSmall)?;
             self.transport.broadcast(&bytes).await?;
         }
 
@@ -125,15 +126,14 @@ impl<T: Transport> MeshNode<T> {
         }
 
         let message_id = self.next_message_id();
-        let envelopes = self.fragmenter.fragment(
-            self.local_address(),
-            message_id,
-            MessageKind::Data,
-            data,
-        )?;
+        let envelopes =
+            self.fragmenter
+                .fragment(self.local_address(), message_id, MessageKind::Data, data)?;
 
         for envelope in envelopes {
-            let bytes = envelope.to_bytes().ok_or(SerializationError::BufferTooSmall)?;
+            let bytes = envelope
+                .to_bytes()
+                .ok_or(SerializationError::BufferTooSmall)?;
             self.transport.send(destination, &bytes).await?;
         }
 
@@ -166,7 +166,11 @@ impl<T: Transport> MeshNode<T> {
     /// Process a received transport packet.
     ///
     /// This handles deserialization, reassembly, and routing.
-    pub async fn process_received(&self, received: ReceivedData, current_tick: u64) -> Result<Option<ReceivedMessage>> {
+    pub async fn process_received(
+        &self,
+        received: ReceivedData,
+        current_tick: u64,
+    ) -> Result<Option<ReceivedMessage>> {
         let envelope = match Envelope::from_bytes(&received.payload) {
             Some(e) => e,
             None => {
@@ -182,7 +186,14 @@ impl<T: Transport> MeshNode<T> {
 
         match envelope.content {
             EnvelopeContent::Complete { kind, payload } => {
-                self.handle_complete_message(envelope.source, envelope.message_id, kind, &payload, received.rssi).await
+                self.handle_complete_message(
+                    envelope.source,
+                    envelope.message_id,
+                    kind,
+                    &payload,
+                    received.rssi,
+                )
+                .await
             }
             EnvelopeContent::Fragment { index, total, data } => {
                 self.handle_fragment(
@@ -193,7 +204,8 @@ impl<T: Transport> MeshNode<T> {
                     &data,
                     current_tick,
                     received.rssi,
-                ).await
+                )
+                .await
             }
             EnvelopeContent::Ack { acked_id } => {
                 log::debug!("Received ACK for message {}", acked_id);
@@ -212,7 +224,8 @@ impl<T: Transport> MeshNode<T> {
     ) -> Result<Option<ReceivedMessage>> {
         // Handle system messages internally
         if kind == MessageKind::System {
-            self.handle_system_message(source, message_id, payload).await?;
+            self.handle_system_message(source, message_id, payload)
+                .await?;
             return Ok(None);
         }
 
@@ -241,14 +254,8 @@ impl<T: Transport> MeshNode<T> {
         rssi: Option<i8>,
     ) -> Result<Option<ReceivedMessage>> {
         let mut reassembler = self.reassembler.lock().await;
-        let complete = reassembler.process_fragment(
-            source,
-            message_id,
-            index,
-            total,
-            data,
-            current_tick,
-        )?;
+        let complete =
+            reassembler.process_fragment(source, message_id, index, total, data, current_tick)?;
 
         if let Some(payload) = complete {
             // Reassembly complete - determine message kind from first byte
@@ -283,15 +290,18 @@ impl<T: Transport> MeshNode<T> {
         };
 
         match sys_msg {
-            SystemMessage::Heartbeat { sequence, timestamp: _ } => {
+            SystemMessage::Heartbeat {
+                sequence,
+                timestamp: _,
+            } => {
                 log::debug!("Received heartbeat {} from {:?}", sequence, source);
-                
+
                 // Respond with ack if configured
                 if self.config.heartbeat.respond_to_heartbeats {
                     let ack = SystemMessage::HeartbeatAck { sequence };
                     let ack_payload = postcard::to_allocvec(&ack)
                         .map_err(|_| SerializationError::SerializeFailed)?;
-                    
+
                     let envelope = Envelope::complete(
                         self.local_address(),
                         self.next_message_id(),
@@ -300,8 +310,10 @@ impl<T: Transport> MeshNode<T> {
                     )
                     .ok_or(SerializationError::BufferTooSmall)?;
 
-                    let bytes = envelope.to_bytes().ok_or(SerializationError::BufferTooSmall)?;
-                    
+                    let bytes = envelope
+                        .to_bytes()
+                        .ok_or(SerializationError::BufferTooSmall)?;
+
                     // Make sure peer is registered before sending
                     if !self.transport.is_peer_registered(source) {
                         self.transport.register_peer(source).await?;
@@ -313,7 +325,10 @@ impl<T: Transport> MeshNode<T> {
                 log::debug!("Received heartbeat ack {} from {:?}", sequence, source);
                 // TODO: Calculate RTT and update registry
             }
-            SystemMessage::Discovery { name, capabilities: _ } => {
+            SystemMessage::Discovery {
+                name,
+                capabilities: _,
+            } => {
                 log::debug!("Received discovery from {:?}: {:?}", source, name);
                 let _ = self.registry.set_name(&source, &name).await;
             }
@@ -343,11 +358,9 @@ impl<T: Transport> MeshNode<T> {
             }
 
             // Wait for next packet or stop signal
-            let received = embassy_futures::select::select(
-                self.transport.receive(),
-                self.stop_signal.wait(),
-            )
-            .await;
+            let received =
+                embassy_futures::select::select(self.transport.receive(), self.stop_signal.wait())
+                    .await;
 
             match received {
                 embassy_futures::select::Either::First(Ok(data)) => {
@@ -390,8 +403,8 @@ impl<T: Transport> MeshNode<T> {
             capabilities: 0, // TODO: Define capability flags
         };
 
-        let payload = postcard::to_allocvec(&msg)
-            .map_err(|_| SerializationError::SerializeFailed)?;
+        let payload =
+            postcard::to_allocvec(&msg).map_err(|_| SerializationError::SerializeFailed)?;
 
         let message_id = self.next_message_id();
         let envelope = Envelope::complete(
@@ -402,7 +415,9 @@ impl<T: Transport> MeshNode<T> {
         )
         .ok_or(SerializationError::BufferTooSmall)?;
 
-        let bytes = envelope.to_bytes().ok_or(SerializationError::BufferTooSmall)?;
+        let bytes = envelope
+            .to_bytes()
+            .ok_or(SerializationError::BufferTooSmall)?;
         self.transport.broadcast(&bytes).await?;
 
         Ok(message_id)
@@ -454,7 +469,7 @@ mod tests {
 
         let msg = node.process_received(received, 1).await.unwrap();
         assert!(msg.is_some());
-        
+
         let msg = msg.unwrap();
         assert_eq!(msg.source, source);
         assert_eq!(msg.id, 42);
@@ -476,5 +491,3 @@ mod tests {
         assert_eq!(msg_id, 0);
     }
 }
-
-

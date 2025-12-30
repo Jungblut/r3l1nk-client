@@ -194,4 +194,3 @@ mod tests {
         assert!(PeerAddress::new(&long_addr).is_none());
     }
 }
-

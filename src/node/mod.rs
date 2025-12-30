@@ -29,5 +29,3 @@ mod mesh_node;
 pub use config::MeshNodeConfig;
 pub use heartbeat::HeartbeatConfig;
 pub use mesh_node::MeshNode;
-
-

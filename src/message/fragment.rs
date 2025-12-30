@@ -143,7 +143,12 @@ impl ReassemblyBuffer {
         }
 
         let idx = index as usize;
-        if self.fragments.get(idx).map(|f| f.is_some()).unwrap_or(false) {
+        if self
+            .fragments
+            .get(idx)
+            .map(|f| f.is_some())
+            .unwrap_or(false)
+        {
             // Already received this fragment
             return Ok(self.is_complete());
         }
@@ -269,9 +274,8 @@ impl Reassembler {
 
     fn cleanup_expired(&mut self, current_tick: u64) {
         let timeout = self.timeout_ticks;
-        self.buffers.retain(|buf| {
-            current_tick.saturating_sub(buf.started_at) < timeout
-        });
+        self.buffers
+            .retain(|buf| current_tick.saturating_sub(buf.started_at) < timeout);
     }
 
     /// Get the number of active reassembly buffers.
@@ -295,9 +299,11 @@ mod tests {
     fn fragmenter_small_message() {
         let fragmenter = Fragmenter::default();
         let source = PeerAddress::new(&[1, 2, 3, 4, 5, 6]).unwrap();
-        
-        let envelopes = fragmenter.fragment(source, 1, MessageKind::Data, b"hello").unwrap();
-        
+
+        let envelopes = fragmenter
+            .fragment(source, 1, MessageKind::Data, b"hello")
+            .unwrap();
+
         assert_eq!(envelopes.len(), 1);
         match &envelopes[0].content {
             EnvelopeContent::Complete { payload, .. } => {
@@ -313,7 +319,9 @@ mod tests {
         let source = PeerAddress::new(&[1, 2, 3, 4, 5, 6]).unwrap();
         let payload = [0u8; 100]; // Larger than fragment size
 
-        let envelopes = fragmenter.fragment(source, 1, MessageKind::Data, &payload).unwrap();
+        let envelopes = fragmenter
+            .fragment(source, 1, MessageKind::Data, &payload)
+            .unwrap();
 
         assert!(envelopes.len() > 1);
         for envelope in &envelopes {
@@ -328,7 +336,7 @@ mod tests {
     fn reassembler_complete() {
         let mut reassembler = Reassembler::default();
         let source = PeerAddress::new(&[1, 2, 3, 4, 5, 6]).unwrap();
-        
+
         // Simulate receiving 3 fragments
         let result1 = reassembler
             .process_fragment(source, 1, 0, 3, b"aaa", 0)
@@ -343,7 +351,7 @@ mod tests {
         let result3 = reassembler
             .process_fragment(source, 1, 1, 3, b"bbb", 2)
             .unwrap();
-        
+
         assert!(result3.is_some());
         assert_eq!(result3.unwrap(), b"aaabbbccc");
     }
@@ -353,10 +361,12 @@ mod tests {
         let fragmenter = Fragmenter::new(50);
         let mut reassembler = Reassembler::default();
         let source = PeerAddress::new(&[1, 2, 3, 4, 5, 6]).unwrap();
-        
+
         let original = b"This is a longer message that needs fragmentation!";
-        let envelopes = fragmenter.fragment(source, 42, MessageKind::Data, original).unwrap();
-        
+        let envelopes = fragmenter
+            .fragment(source, 42, MessageKind::Data, original)
+            .unwrap();
+
         let mut result = None;
         for (tick, envelope) in envelopes.iter().enumerate() {
             if let EnvelopeContent::Fragment { index, total, data } = &envelope.content {
@@ -365,9 +375,8 @@ mod tests {
                     .unwrap();
             }
         }
-        
+
         assert!(result.is_some());
         assert_eq!(result.unwrap(), original.to_vec());
     }
 }
-

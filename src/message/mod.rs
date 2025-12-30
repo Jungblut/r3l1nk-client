@@ -18,5 +18,4 @@ mod fragment;
 mod types;
 
 pub use fragment::{Fragmenter, Reassembler, ReassemblyBuffer};
-pub use types::{Envelope, EnvelopeContent, MessageId, MessageKind, MeshMessage, SystemMessage};
-
+pub use types::{Envelope, EnvelopeContent, MeshMessage, MessageId, MessageKind, SystemMessage};

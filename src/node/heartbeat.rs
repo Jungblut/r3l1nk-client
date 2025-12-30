@@ -88,8 +88,9 @@ impl<T: Transport> HeartbeatService<T> {
             timestamp: None, // Would be set from RTC if available
         };
 
-        let payload = postcard::to_allocvec(&msg).map_err(|_| crate::error::SerializationError::SerializeFailed)?;
-        
+        let payload = postcard::to_allocvec(&msg)
+            .map_err(|_| crate::error::SerializationError::SerializeFailed)?;
+
         let envelope = Envelope::complete(
             self.transport.local_address(),
             message_id,
@@ -98,7 +99,9 @@ impl<T: Transport> HeartbeatService<T> {
         )
         .ok_or(crate::error::SerializationError::BufferTooSmall)?;
 
-        let bytes = envelope.to_bytes().ok_or(crate::error::SerializationError::BufferTooSmall)?;
+        let bytes = envelope
+            .to_bytes()
+            .ok_or(crate::error::SerializationError::BufferTooSmall)?;
         self.transport.broadcast(&bytes).await?;
 
         Ok(sequence)
@@ -112,8 +115,9 @@ impl<T: Transport> HeartbeatService<T> {
         message_id: u32,
     ) -> Result<()> {
         let msg = SystemMessage::HeartbeatAck { sequence };
-        let payload = postcard::to_allocvec(&msg).map_err(|_| crate::error::SerializationError::SerializeFailed)?;
-        
+        let payload = postcard::to_allocvec(&msg)
+            .map_err(|_| crate::error::SerializationError::SerializeFailed)?;
+
         let envelope = Envelope::complete(
             self.transport.local_address(),
             message_id,
@@ -122,7 +126,9 @@ impl<T: Transport> HeartbeatService<T> {
         )
         .ok_or(crate::error::SerializationError::BufferTooSmall)?;
 
-        let bytes = envelope.to_bytes().ok_or(crate::error::SerializationError::BufferTooSmall)?;
+        let bytes = envelope
+            .to_bytes()
+            .ok_or(crate::error::SerializationError::BufferTooSmall)?;
         self.transport.send(destination, &bytes).await?;
 
         Ok(())
@@ -151,11 +157,7 @@ impl<T: Transport> HeartbeatService<T> {
             registry.tick_heartbeats().await;
 
             // Wait for next interval or stop signal
-            embassy_futures::select::select(
-                Timer::after(interval),
-                self.stop_signal.wait(),
-            )
-            .await;
+            embassy_futures::select::select(Timer::after(interval), self.stop_signal.wait()).await;
         }
     }
 
@@ -233,5 +235,3 @@ mod tests {
         assert_eq!(sequence, 0);
     }
 }
-
-

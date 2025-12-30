@@ -14,5 +14,3 @@
 mod registry;
 
 pub use registry::{PeerInfo, PeerRegistry, PeerState};
-
-

@@ -81,7 +81,7 @@ pub mod transport;
 /// ```
 pub mod prelude {
     pub use crate::error::{Error, Result};
-    pub use crate::message::{Envelope, MessageKind, MeshMessage, SystemMessage};
+    pub use crate::message::{Envelope, MeshMessage, MessageKind, SystemMessage};
     pub use crate::node::{HeartbeatConfig, MeshNode, MeshNodeConfig};
     pub use crate::peer::{PeerInfo, PeerRegistry, PeerState};
     pub use crate::transport::{PeerAddress, Transport, TransportCapabilities};
@@ -101,8 +101,8 @@ mod tests {
 
     #[tokio::test]
     async fn integration_broadcast_and_receive() {
-        use heapless::Vec as HeaplessVec;
         use crate::transport::ReceivedData;
+        use heapless::Vec as HeaplessVec;
 
         // Create two nodes
         let addr1 = PeerAddress::new(&[1, 1, 1, 1, 1, 1]).unwrap();
@@ -118,7 +118,8 @@ mod tests {
         let msg_id = node1.broadcast(b"hello from node1").await.unwrap();
 
         // Create what node2 would receive
-        let envelope = Envelope::complete(addr1, msg_id, MessageKind::Data, b"hello from node1").unwrap();
+        let envelope =
+            Envelope::complete(addr1, msg_id, MessageKind::Data, b"hello from node1").unwrap();
         let bytes = envelope.to_bytes().unwrap();
         let mut payload = HeaplessVec::new();
         payload.extend_from_slice(&bytes).unwrap();

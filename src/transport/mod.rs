@@ -26,4 +26,3 @@ pub use traits::*;
 
 #[cfg(feature = "mock")]
 pub mod mock;
-

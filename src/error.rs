@@ -178,4 +178,3 @@ mod tests {
         assert!(matches!(err, Error::Transport(TransportError::SendFailed)));
     }
 }
-
