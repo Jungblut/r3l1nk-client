@@ -8,16 +8,16 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use ml_dsa::MlDsa44;
 use ml_dsa::pkcs8::PrivateKeyInfoRef;
-use ml_dsa::pkcs8::spki::{AssociatedAlgorithmIdentifier, SubjectPublicKeyInfoRef};
-use ml_dsa::{EncodedVerifyingKey, MlDsa44, Seed, Signature, SigningKey, VerifyingKey};
+use ml_dsa::pkcs8::spki::AssociatedAlgorithmIdentifier;
 use x509_cert::der::oid::AssociatedOid;
 use x509_cert::der::{Decode, Encode, Header, Reader, SliceReader};
 use x509_cert::ext::pkix::name::GeneralName;
 use x509_cert::ext::pkix::{BasicConstraints, KeyUsage, SubjectAltName};
 use x509_cert::{AlgorithmIdentifier, Certificate, Version};
-use zeroize::Zeroizing;
 
+use super::crypto::{self, PublicKey, SigningSeed};
 use crate::error::CertificateError;
 use crate::transport::PeerAddress;
 
@@ -41,7 +41,7 @@ struct Parsed<'a> {
     certificate: Certificate,
     /// The signed part, exactly as received.
     signed: &'a [u8],
-    key: VerifyingKey<MlDsa44>,
+    key: Box<PublicKey>,
     extensions: Extensions,
 }
 
@@ -71,10 +71,11 @@ impl<'a> Parsed<'a> {
             return Err(CertificateError::Malformed);
         }
 
-        let spki = tbs.subject_public_key_info().to_der().map_err(malformed)?;
-        let key = SubjectPublicKeyInfoRef::from_der(&spki)
-            .ok()
-            .and_then(|spki| VerifyingKey::try_from(spki).ok())
+        let key = tbs
+            .subject_public_key_info()
+            .subject_public_key
+            .as_bytes()
+            .and_then(|bytes| Box::<[u8]>::from(bytes).try_into().ok())
             .ok_or(CertificateError::Malformed)?;
 
         let extensions = Self::extensions(&certificate)?;
@@ -115,12 +116,11 @@ impl<'a> Parsed<'a> {
         Ok(result)
     }
 
-    fn is_signed_by(&self, key: &VerifyingKey<MlDsa44>) -> bool {
+    fn is_signed_by(&self, key: &PublicKey) -> bool {
         self.certificate
             .signature()
             .as_bytes()
-            .and_then(|bytes| Signature::try_from(bytes).ok())
-            .is_some_and(|signature| key.verify_with_context(self.signed, &[], &signature))
+            .is_some_and(|signature| crypto::verify(key, self.signed, &[], signature))
     }
 
     fn validity(&self) -> Validity {
@@ -191,8 +191,7 @@ impl Validity {
 pub struct TrustAnchor {
     /// DER-encoded subject name.
     subject: Vec<u8>,
-    /// Kept encoded: this is rarely needed, and 20 times larger when decoded.
-    key: Box<EncodedVerifyingKey<MlDsa44>>,
+    key: Box<PublicKey>,
     validity: Validity,
 }
 
@@ -217,14 +216,14 @@ impl TrustAnchor {
                 .to_der()
                 .map_err(|_| CertificateError::Malformed)?,
             validity: parsed.validity(),
-            key: Box::new(parsed.key.encode()),
+            key: parsed.key,
         })
     }
 }
 
 /// A certificate that passed all checks of [`verify_certificate`].
 pub struct VerifiedCertificate {
-    pub(crate) key: VerifyingKey<MlDsa44>,
+    pub(crate) key: Box<PublicKey>,
     /// Serial number, as big-endian bytes.
     pub serial: Vec<u8>,
     /// Last Unix second at which the certificate and its CA are both valid.
@@ -258,7 +257,7 @@ pub fn verify_certificate(
         return Err(CertificateError::UnknownIssuer);
     }
     let anchor = issuers
-        .find(|a| parsed.is_signed_by(&VerifyingKey::decode(&a.key)))
+        .find(|a| parsed.is_signed_by(&a.key))
         .ok_or(CertificateError::InvalidSignature)?;
 
     anchor.validity.check(unix_time)?;
@@ -290,7 +289,7 @@ pub(crate) fn same_serial(a: &[u8], b: &[u8]) -> bool {
 pub struct NodeIdentity {
     pub(crate) certificate: Vec<u8>,
     /// The private key. Expanded only when needed, because that takes 50 KB.
-    seed: Zeroizing<[u8; 32]>,
+    pub(super) seed: SigningSeed,
     address: PeerAddress,
 }
 
@@ -316,10 +315,8 @@ impl NodeIdentity {
             _ => return Err(CertificateError::InvalidKey),
         };
         let seed =
-            Zeroizing::new(<[u8; 32]>::try_from(seed).map_err(|_| CertificateError::InvalidKey)?);
-        let key = SigningKey::<MlDsa44>::from_seed(&Seed::from(*seed));
-        let public: &VerifyingKey<MlDsa44> = key.as_ref();
-        if public.encode() != parsed.key.encode() {
+            SigningSeed::new(<[u8; 32]>::try_from(seed).map_err(|_| CertificateError::InvalidKey)?);
+        if crypto::public_key(&seed).as_ref() != Some(&parsed.key) {
             return Err(CertificateError::KeyMismatch);
         }
         Ok(Self {
@@ -327,10 +324,6 @@ impl NodeIdentity {
             seed,
             address,
         })
-    }
-
-    pub(crate) fn signing_key(&self) -> SigningKey<MlDsa44> {
-        SigningKey::from_seed(&Seed::from(*self.seed))
     }
 
     #[cfg(test)]

@@ -13,17 +13,40 @@
 //!
 //! See `tests/fixtures/generate.sh` for how to issue certificates with OpenSSL.
 //!
+//! # Memory
+//!
+//! Handshakes need a lot of stack, wherever [`MeshNode::run`] is polled, and so does loading a
+//! [`NodeIdentity`]. How much depends on the implementation of the cryptography. All of them
+//! are compatible with each other. Measured on a PC, so leave some margin:
+//!
+//! | Build                                       | Stack  |
+//! |---------------------------------------------|--------|
+//! | default, pure Rust                          | 132 KB |
+//! | feature `low-memory`, needs a C compiler    | 85 KB  |
+//! | the same, with the compiler flags below     | 58 KB  |
+//!
+//! The flags trade speed for memory. They only work in the project that builds the
+//! final program, in `.cargo/config.toml`:
+//!
+//! ```toml
+//! [build]
+//! rustflags = [
+//!     "--cfg", "mldsa_native_reduce_ram",
+//!     "--cfg", "mldsa_native_serial_fips202",
+//!     "--cfg", "mlkem_native_serial_fips202",
+//! ]
+//! ```
+//!
 //! # Limits
 //!
 //! - Anyone in radio range can still jam the channel or disturb handshakes in progress.
 //! - Peers' certificates and addresses are visible to eavesdroppers.
-//! - Handshakes need about 136 KB of stack (measured on a PC), wherever [`MeshNode::run`] is polled. Loading a
-//!   [`NodeIdentity`] and creating a node need as much.
 //! - The cryptography crates used have not been independently audited.
 //!
 //! [`MeshNode::run`]: crate::node::MeshNode::run
 
 mod certificate;
+mod crypto;
 mod handshake;
 mod protocol;
 mod session;

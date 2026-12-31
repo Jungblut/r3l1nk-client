@@ -3,13 +3,10 @@
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 
-use ml_dsa::{MlDsa44, Signature, VerifyingKey};
-use ml_kem::kem::{Decapsulate, Encapsulate, KeyExport, TryKeyInit};
-use ml_kem::{DecapsulationKey768, EncapsulationKey768};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
 
+use super::crypto::{self, DecapsulationKey, PublicKey, SharedSecret};
 use super::{NodeIdentity, Random};
 use crate::message::{EnvelopeContent, MAX_FRAGMENT_DATA};
 use crate::transport::PeerAddress;
@@ -27,7 +24,6 @@ const RESPONDER_CONTEXT: &[u8] = b"r3l1nk handshake v1 responder";
 const INITIATOR_CONTEXT: &[u8] = b"r3l1nk handshake v1 initiator";
 
 pub(super) type Transcript = [u8; 32];
-pub(super) type SharedSecret = Zeroizing<[u8; 32]>;
 
 /// Extend a transcript hash. Parts are length-prefixed, so they can't be shifted around.
 fn extend(transcript: &Transcript, parts: &[&[u8]]) -> Transcript {
@@ -59,30 +55,6 @@ fn start_transcript(
     )
 }
 
-fn sign(
-    identity: &NodeIdentity,
-    transcript: &Transcript,
-    context: &[u8],
-    random: &mut Random,
-) -> Option<Vec<u8>> {
-    let signature = identity
-        .signing_key()
-        .expanded_key()
-        .sign_randomized(transcript, context, random)
-        .ok()?;
-    Some(signature.encode().to_vec())
-}
-
-fn verify(
-    key: &VerifyingKey<MlDsa44>,
-    transcript: &Transcript,
-    context: &[u8],
-    signature: &[u8],
-) -> bool {
-    Signature::try_from(signature)
-        .is_ok_and(|signature| key.verify_with_context(transcript, context, &signature))
-}
-
 /// Second message, from the responder. The first is just an ML-KEM key.
 #[derive(Serialize, Deserialize)]
 struct Message2<'a> {
@@ -100,7 +72,7 @@ struct Message3<'a> {
 
 /// The initiator's state while waiting for the second message.
 pub(super) struct Initiator {
-    key: Box<DecapsulationKey768>,
+    key: DecapsulationKey,
     transcript: Transcript,
 }
 
@@ -110,14 +82,11 @@ impl Initiator {
         local: &PeerAddress,
         peer: &PeerAddress,
         id: u32,
-        random: &Random,
-    ) -> (Self, Vec<u8>) {
-        let mut seed = Zeroizing::new([0u8; 64]);
-        (random.0)(&mut *seed);
-        let key = Box::new(DecapsulationKey768::from_seed((*seed).into()));
-        let message1 = key.encapsulation_key().to_bytes().to_vec();
+        random: &mut Random,
+    ) -> Option<(Self, Vec<u8>)> {
+        let (key, message1) = DecapsulationKey::generate(random)?;
         let transcript = start_transcript(local, peer, id, &message1);
-        (Self { key, transcript }, message1)
+        Some((Self { key, transcript }, message1))
     }
 
     /// Check the responder's message. `verify_certificate` returns the key to trust.
@@ -128,30 +97,30 @@ impl Initiator {
         message2: &[u8],
         identity: &NodeIdentity,
         random: &mut Random,
-        verify_certificate: impl FnOnce(&[u8]) -> Result<VerifyingKey<MlDsa44>, E>,
+        verify_certificate: impl FnOnce(&[u8]) -> Result<Box<PublicKey>, E>,
     ) -> Result<(Vec<u8>, SharedSecret, Transcript), Failure<E>> {
         let msg: Message2 = postcard::from_bytes(message2).map_err(|_| Failure::Malformed)?;
         let key = verify_certificate(msg.certificate).map_err(Failure::Certificate)?;
         let signed = extend(&self.transcript, &[msg.ciphertext, msg.certificate]);
-        if !verify(&key, &signed, RESPONDER_CONTEXT, msg.signature) {
+        if !crypto::verify(&key, &signed, RESPONDER_CONTEXT, msg.signature) {
             return Err(Failure::Signature);
         }
         let secret = self
             .key
-            .decapsulate_slice(msg.ciphertext)
-            .map_err(|_| Failure::Malformed)?;
+            .decapsulate(msg.ciphertext)
+            .ok_or(Failure::Malformed)?;
 
         let answered = extend(&signed, &[msg.signature]);
         let to_sign = extend(&answered, &[&identity.certificate]);
-        let signature =
-            sign(identity, &to_sign, INITIATOR_CONTEXT, random).ok_or(Failure::Signature)?;
+        let signature = crypto::sign(&identity.seed, &to_sign, INITIATOR_CONTEXT, random)
+            .ok_or(Failure::Signature)?;
         let message3 = postcard::to_allocvec(&Message3 {
             certificate: &identity.certificate,
             signature: &signature,
         })
         .map_err(|_| Failure::Malformed)?;
         let transcript = extend(&to_sign, &[&signature]);
-        Ok((message3, Zeroizing::new(secret.into()), transcript))
+        Ok((message3, secret, transcript))
     }
 }
 
@@ -171,11 +140,10 @@ impl Responder {
         identity: &NodeIdentity,
         random: &mut Random,
     ) -> Option<(Self, Vec<u8>)> {
-        let key = EncapsulationKey768::new_from_slice(message1).ok()?;
-        let (ciphertext, secret) = key.encapsulate_with_rng(random);
+        let (ciphertext, secret) = crypto::encapsulate(message1, random)?;
         let transcript = start_transcript(peer, local, id, message1);
         let signed = extend(&transcript, &[&ciphertext, &identity.certificate]);
-        let signature = sign(identity, &signed, RESPONDER_CONTEXT, random)?;
+        let signature = crypto::sign(&identity.seed, &signed, RESPONDER_CONTEXT, random)?;
         let message2 = postcard::to_allocvec(&Message2 {
             ciphertext: &ciphertext,
             certificate: &identity.certificate,
@@ -183,7 +151,7 @@ impl Responder {
         })
         .ok()?;
         let state = Self {
-            secret: Zeroizing::new(secret.into()),
+            secret,
             transcript: extend(&signed, &[&signature]),
         };
         Some((state, message2))
@@ -193,12 +161,12 @@ impl Responder {
     pub fn finish<E>(
         &self,
         message3: &[u8],
-        verify_certificate: impl FnOnce(&[u8]) -> Result<VerifyingKey<MlDsa44>, E>,
+        verify_certificate: impl FnOnce(&[u8]) -> Result<Box<PublicKey>, E>,
     ) -> Result<(SharedSecret, Transcript), Failure<E>> {
         let msg: Message3 = postcard::from_bytes(message3).map_err(|_| Failure::Malformed)?;
         let key = verify_certificate(msg.certificate).map_err(Failure::Certificate)?;
         let signed = extend(&self.transcript, &[msg.certificate]);
-        if !verify(&key, &signed, INITIATOR_CONTEXT, msg.signature) {
+        if !crypto::verify(&key, &signed, INITIATOR_CONTEXT, msg.signature) {
             return Err(Failure::Signature);
         }
         Ok((self.secret.clone(), extend(&signed, &[msg.signature])))
@@ -357,7 +325,7 @@ mod tests {
         identity
     }
 
-    fn check(n: u8) -> impl Fn(&[u8]) -> Result<VerifyingKey<MlDsa44>, CertificateError> {
+    fn check(n: u8) -> impl Fn(&[u8]) -> Result<Box<PublicKey>, CertificateError> {
         let ca = TrustAnchor::from_der(fixture!("ca.crt")).unwrap();
         move |der| {
             verify_certificate(der, core::slice::from_ref(&ca), &[], addr(n), 1_893_456_000)
@@ -374,7 +342,7 @@ mod tests {
         responder_id: u32,
         mut alter: impl FnMut(u8, &mut Vec<u8>),
     ) -> Outcome {
-        let (state1, mut message) = Initiator::start(&addr(1), &addr(2), 7, &random());
+        let (state1, mut message) = Initiator::start(&addr(1), &addr(2), 7, &mut random()).unwrap();
         alter(1, &mut message);
         let (state2, mut message) = Responder::start(
             &addr(2),

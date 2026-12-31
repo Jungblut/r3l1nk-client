@@ -16,6 +16,10 @@ Nodes created with `MeshNode::new` authenticate each other with X.509 certificat
 (ML-DSA-44), agree on keys with ML-KEM-768, and encrypt every packet with ChaCha20-Poly1305.
 Nodes created with `MeshNode::new_insecure` trust everyone in range.
 
+On small microcontrollers, enable the `low-memory` feature: handshakes then need as little as 58 KB of stack
+instead of 132 KB.
+See the documentation of the `security` module.
+
 `examples/esp32` is a complete program for ESP32 chips, including a script that issues a
 certificate for each robot.
 

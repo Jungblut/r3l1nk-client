@@ -19,6 +19,9 @@ esp-idf = ["dep:esp-idf-svc", "embassy-time/generic-queue-64"]
 # Host support: provides the critical-section and embassy-time implementations
 # that an embedded HAL would otherwise supply. Do not enable on a microcontroller.
 std = ["critical-section/std", "embassy-time/std", "embassy-time/generic-queue-64"]
+# Authentication with much less stack, for small microcontrollers. Needs a C compiler. See the
+# documentation of the `security` module.
+low-memory = ["dep:mldsa-native", "dep:mlkem-native"]
 # Enable mock transport and in-memory network for testing
 mock = []
 
@@ -45,6 +48,10 @@ sha2 = { version = "0.11", default-features = false }
 x509-cert = { version = "0.3", default-features = false }
 rand_core = "0.10"
 zeroize = { version = "1", default-features = false, features = ["alloc"] }
+
+# Optional: C implementations of the same algorithms
+mldsa-native = { version = "0.1", optional = true, default-features = false, features = ["mldsa44", "keygen", "sign", "verify"] }
+mlkem-native = { version = "0.1", optional = true, default-features = false, features = ["mlkem768", "keygen", "encapsulate", "decapsulate"] }
 
 # Optional: ESP-IDF dependencies
 esp-idf-svc = { version = "0.54", optional = true, default-features = false, features = ["alloc", "critical-section", "embassy-sync", "embassy-time-driver"] }

@@ -338,11 +338,14 @@ impl Security {
         {
             return;
         }
-        let random = Random(self.config.fill_random);
+        let mut random = Random(self.config.fill_random);
         let mut id = [0; 4];
         (random.0)(&mut id);
         let id = u32::from_le_bytes(id);
-        let (state, message1) = Initiator::start(&self.local, &peer, id, &random);
+        let Some((state, message1)) = Initiator::start(&self.local, &peer, id, &mut random) else {
+            log::warn!("Failed to generate a key");
+            return;
+        };
         let mut outgoing = Outgoing::new(id, 1, message1, self.chunk);
         out.packets
             .extend(outgoing.poll(now).into_iter().map(|p| (peer, p)));
