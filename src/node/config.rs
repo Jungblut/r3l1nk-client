@@ -13,10 +13,15 @@ pub struct MeshNodeConfig {
     pub max_peers: usize,
     /// Maximum missed heartbeats before marking peer offline.
     pub max_missed_heartbeats: u8,
-    /// Enable automatic peer discovery.
+    /// Announce our name when the node starts and whenever a new peer appears.
     pub auto_discovery: bool,
     /// Timeout for message reassembly (in milliseconds).
     pub reassembly_timeout_ms: u64,
+    /// First message ID to use.
+    ///
+    /// Set this to a random number (e.g. from the hardware RNG) on every boot, so
+    /// that peers can't confuse messages from before and after a restart.
+    pub initial_message_id: u32,
 }
 
 impl Default for MeshNodeConfig {
@@ -28,6 +33,7 @@ impl Default for MeshNodeConfig {
             max_missed_heartbeats: 3,
             auto_discovery: true,
             reassembly_timeout_ms: 5000,
+            initial_message_id: 0,
         }
     }
 }
@@ -44,6 +50,12 @@ impl MeshNodeConfig {
     /// Set heartbeat configuration.
     pub fn heartbeat(mut self, config: HeartbeatConfig) -> Self {
         self.heartbeat = config;
+        self
+    }
+
+    /// Set the first message ID, ideally a random number on every boot.
+    pub fn initial_message_id(mut self, id: u32) -> Self {
+        self.initial_message_id = id;
         self
     }
 

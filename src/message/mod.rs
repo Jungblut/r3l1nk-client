@@ -6,7 +6,7 @@
 //! # Message Types
 //!
 //! - [`MeshMessage`]: High-level message wrapper with automatic fragmentation
-//! - [`Fragment`]: Individual packet fragment for transmission
+//! - [`EnvelopeContent::Fragment`]: Individual packet fragment for transmission
 //! - [`Envelope`]: Wire format for all protocol messages
 //!
 //! # Fragmentation
@@ -18,4 +18,4 @@ mod fragment;
 mod types;
 
 pub use fragment::{Fragmenter, Reassembler, ReassemblyBuffer};
-pub use types::{Envelope, EnvelopeContent, MeshMessage, MessageId, MessageKind, SystemMessage};
+pub use types::*;

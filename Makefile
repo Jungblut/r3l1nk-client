@@ -10,7 +10,7 @@ release:
 
 # Run tests
 test:
-	cargo test --lib --features mock
+	cargo test
 
 # Clean build artifacts
 clean:
@@ -22,7 +22,7 @@ fmt:
 
 # Run clippy linter
 lint:
-	cargo clippy --features mock -- -D warnings
+	cargo clippy --all-targets -- -D warnings
 
 # Check compilation without building
 check:

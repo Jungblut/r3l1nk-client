@@ -8,10 +8,11 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
+use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec as HeaplessVec;
 
 use super::config::MeshNodeConfig;
-use crate::error::{Result, SerializationError};
+use crate::error::{FragmentationError, Result, SerializationError};
 use crate::message::{
     Envelope, EnvelopeContent, Fragmenter, MessageId, MessageKind, Reassembler, SystemMessage,
 };
@@ -20,6 +21,18 @@ use crate::transport::{PeerAddress, ReceivedData, Transport, TransportCapabiliti
 
 /// Channel capacity for received messages.
 const RX_CHANNEL_CAPACITY: usize = 16;
+
+/// Pause after a transport receive error, so a broken transport can't starve other tasks.
+const RECEIVE_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+/// Clears the running flag even if the `run` future is dropped.
+struct RunningGuard<'a>(&'a AtomicBool);
+
+impl Drop for RunningGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 /// A received message from the mesh network.
 #[derive(Debug, Clone)]
@@ -47,6 +60,10 @@ pub struct MeshNode<T: Transport> {
     fragmenter: Fragmenter,
     reassembler: embassy_sync::mutex::Mutex<CriticalSectionRawMutex, Reassembler>,
     message_id_counter: AtomicU32,
+    heartbeat_sequence: AtomicU32,
+    /// Sequence and send time (ms) of our latest heartbeat, for RTT.
+    last_heartbeat: embassy_sync::mutex::Mutex<CriticalSectionRawMutex, Option<(u32, u64)>>,
+    dropped_messages: AtomicU32,
     running: AtomicBool,
     stop_signal: Signal<CriticalSectionRawMutex, ()>,
     rx_channel: Channel<CriticalSectionRawMutex, ReceivedMessage, RX_CHANNEL_CAPACITY>,
@@ -62,10 +79,16 @@ impl<T: Transport> MeshNode<T> {
         Self {
             transport,
             config: config.clone(),
-            registry: PeerRegistry::new(config.max_missed_heartbeats, config.max_peers),
+            registry: PeerRegistry::new(
+                config.max_missed_heartbeats,
+                config.max_peers.min(capabilities.max_peers),
+            ),
             fragmenter,
             reassembler: embassy_sync::mutex::Mutex::new(reassembler),
-            message_id_counter: AtomicU32::new(0),
+            message_id_counter: AtomicU32::new(config.initial_message_id),
+            heartbeat_sequence: AtomicU32::new(0),
+            last_heartbeat: embassy_sync::mutex::Mutex::new(None),
+            dropped_messages: AtomicU32::new(0),
             running: AtomicBool::new(false),
             stop_signal: Signal::new(),
             rx_channel: Channel::new(),
@@ -80,6 +103,22 @@ impl<T: Transport> MeshNode<T> {
     /// Get the transport capabilities.
     pub fn capabilities(&self) -> TransportCapabilities {
         self.transport.capabilities()
+    }
+
+    /// Get the underlying transport.
+    pub fn transport(&self) -> &T {
+        &self.transport
+    }
+
+    /// Largest payload accepted by [`send`](Self::send) and [`broadcast`](Self::broadcast).
+    pub fn max_message_size(&self) -> usize {
+        self.fragmenter.max_message_size()
+    }
+
+    /// Number of received messages dropped because [`receive`](Self::receive) was
+    /// not called often enough.
+    pub fn dropped_messages(&self) -> u32 {
+        self.dropped_messages.load(Ordering::Relaxed)
     }
 
     /// Get the peer registry.
@@ -101,43 +140,56 @@ impl<T: Transport> MeshNode<T> {
     ///
     /// Large messages are automatically fragmented.
     pub async fn broadcast(&self, data: &[u8]) -> Result<MessageId> {
-        let message_id = self.next_message_id();
-        let envelopes =
-            self.fragmenter
-                .fragment(self.local_address(), message_id, MessageKind::Data, data)?;
-
-        for envelope in envelopes {
-            let bytes = envelope
-                .to_bytes()
-                .ok_or(SerializationError::BufferTooSmall)?;
-            self.transport.broadcast(&bytes).await?;
-        }
-
-        Ok(message_id)
+        self.send_data(None, data).await
     }
 
     /// Send data to a specific peer.
     ///
     /// Large messages are automatically fragmented.
     pub async fn send(&self, destination: PeerAddress, data: &[u8]) -> Result<MessageId> {
-        // Ensure peer is registered
-        if !self.transport.is_peer_registered(destination) {
-            self.transport.register_peer(destination).await?;
-        }
+        self.send_data(Some(destination), data).await
+    }
 
+    async fn send_data(&self, destination: Option<PeerAddress>, data: &[u8]) -> Result<MessageId> {
         let message_id = self.next_message_id();
         let envelopes =
             self.fragmenter
                 .fragment(self.local_address(), message_id, MessageKind::Data, data)?;
-
         for envelope in envelopes {
-            let bytes = envelope
-                .to_bytes()
-                .ok_or(SerializationError::BufferTooSmall)?;
-            self.transport.send(destination, &bytes).await?;
+            self.transmit(destination, message_id, envelope.content)
+                .await?;
         }
-
         Ok(message_id)
+    }
+
+    /// Send one packet to a peer, or to everyone if `destination` is `None`.
+    async fn transmit(
+        &self,
+        destination: Option<PeerAddress>,
+        message_id: MessageId,
+        content: EnvelopeContent,
+    ) -> Result<()> {
+        let envelope = Envelope {
+            version: Envelope::VERSION,
+            source: self.local_address(),
+            message_id,
+            content,
+        };
+        let bytes = envelope
+            .to_bytes()
+            .ok_or(SerializationError::BufferTooSmall)?;
+        if bytes.len() > self.capabilities().mtu {
+            return Err(FragmentationError::MtuTooSmall.into());
+        }
+        match destination {
+            Some(peer) => {
+                if !self.transport.is_peer_registered(peer) {
+                    self.transport.register_peer(peer).await?;
+                }
+                self.transport.send(peer, &bytes).await
+            }
+            None => self.transport.broadcast(&bytes).await,
+        }
     }
 
     /// Receive the next message.
@@ -165,11 +217,12 @@ impl<T: Transport> MeshNode<T> {
 
     /// Process a received transport packet.
     ///
-    /// This handles deserialization, reassembly, and routing.
+    /// This handles validation, reassembly, and peer tracking. [`run`](Self::run) calls
+    /// it for every packet; `current_ms` is a monotonic time in milliseconds.
     pub async fn process_received(
         &self,
         received: ReceivedData,
-        current_tick: u64,
+        current_ms: u64,
     ) -> Result<Option<ReceivedMessage>> {
         let envelope = match Envelope::from_bytes(&received.payload) {
             Some(e) => e,
@@ -179,30 +232,72 @@ impl<T: Transport> MeshNode<T> {
             }
         };
 
-        // Update peer registry
-        self.registry
-            .upsert(envelope.source, current_tick, received.rssi)
-            .await?;
+        if envelope.version != Envelope::VERSION {
+            log::debug!("Ignoring protocol version {}", envelope.version);
+            return Ok(None);
+        }
+        // Peers talk directly, so the sender must be who the transport says it is
+        if envelope.source != received.source || envelope.source == self.local_address() {
+            log::debug!("Ignoring packet with wrong source {:?}", envelope.source);
+            return Ok(None);
+        }
 
-        match envelope.content {
+        let Envelope {
+            source,
+            message_id,
+            content,
+            ..
+        } = envelope;
+
+        // Update peer registry. If it's full we still deliver, but don't track or answer.
+        let tracked = match self
+            .registry
+            .upsert(source, current_ms, received.rssi)
+            .await
+        {
+            Ok(upserted) => {
+                if let Some(evicted) = upserted.evicted
+                    && let Err(e) = self.transport.unregister_peer(evicted).await
+                {
+                    log::warn!("Failed to unregister peer: {}", e);
+                }
+                if upserted.is_new && self.config.auto_discovery {
+                    // Tell the peer our name and ask for theirs
+                    for msg in [self.discovery_message(), SystemMessage::PeerRequest] {
+                        if let Err(e) = self.send_system(Some(source), &msg).await {
+                            log::warn!("Failed to introduce ourselves: {}", e);
+                        }
+                    }
+                }
+                true
+            }
+            Err(e) => {
+                log::warn!("Not tracking {:?}: {}", source, e);
+                false
+            }
+        };
+
+        match content {
             EnvelopeContent::Complete { kind, payload } => {
                 self.handle_complete_message(
-                    envelope.source,
-                    envelope.message_id,
+                    source,
+                    message_id,
                     kind,
                     &payload,
                     received.rssi,
+                    current_ms,
+                    tracked,
                 )
                 .await
             }
             EnvelopeContent::Fragment { index, total, data } => {
                 self.handle_fragment(
-                    envelope.source,
-                    envelope.message_id,
+                    source,
+                    message_id,
                     index,
                     total,
                     &data,
-                    current_tick,
+                    current_ms,
                     received.rssi,
                 )
                 .await
@@ -214,6 +309,7 @@ impl<T: Transport> MeshNode<T> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_complete_message(
         &self,
         source: PeerAddress,
@@ -221,11 +317,15 @@ impl<T: Transport> MeshNode<T> {
         kind: MessageKind,
         payload: &[u8],
         rssi: Option<i8>,
+        current_ms: u64,
+        tracked: bool,
     ) -> Result<Option<ReceivedMessage>> {
         // Handle system messages internally
         if kind == MessageKind::System {
-            self.handle_system_message(source, message_id, payload)
-                .await?;
+            if tracked {
+                self.handle_system_message(source, payload, current_ms)
+                    .await?;
+            }
             return Ok(None);
         }
 
@@ -237,8 +337,7 @@ impl<T: Transport> MeshNode<T> {
             rssi,
         };
 
-        // Try to send to channel, drop if full
-        let _ = self.rx_channel.try_send(msg.clone());
+        self.enqueue(msg.clone());
         Ok(Some(msg))
     }
 
@@ -250,16 +349,15 @@ impl<T: Transport> MeshNode<T> {
         index: u8,
         total: u8,
         data: &[u8],
-        current_tick: u64,
+        current_ms: u64,
         rssi: Option<i8>,
     ) -> Result<Option<ReceivedMessage>> {
         let mut reassembler = self.reassembler.lock().await;
         let complete =
-            reassembler.process_fragment(source, message_id, index, total, data, current_tick)?;
+            reassembler.process_fragment(source, message_id, index, total, data, current_ms)?;
 
         if let Some(payload) = complete {
-            // Reassembly complete - determine message kind from first byte
-            // For now, assume data messages (system messages are small enough to not fragment)
+            // The fragmenter only accepts data messages
             let msg = ReceivedMessage {
                 source,
                 id: message_id,
@@ -268,18 +366,26 @@ impl<T: Transport> MeshNode<T> {
                 rssi,
             };
 
-            let _ = self.rx_channel.try_send(msg.clone());
+            self.enqueue(msg.clone());
             Ok(Some(msg))
         } else {
             Ok(None)
         }
     }
 
+    /// Queue a message for `receive`, dropping it if the application is too slow.
+    fn enqueue(&self, msg: ReceivedMessage) {
+        if self.rx_channel.try_send(msg).is_err() {
+            self.dropped_messages.fetch_add(1, Ordering::Relaxed);
+            log::warn!("Receive queue full, dropping message");
+        }
+    }
+
     async fn handle_system_message(
         &self,
         source: PeerAddress,
-        _message_id: MessageId,
         payload: &[u8],
+        current_ms: u64,
     ) -> Result<()> {
         let sys_msg: SystemMessage = match postcard::from_bytes(payload) {
             Ok(m) => m,
@@ -296,34 +402,26 @@ impl<T: Transport> MeshNode<T> {
             } => {
                 log::debug!("Received heartbeat {} from {:?}", sequence, source);
 
+                self.registry
+                    .record_heartbeat(&source, sequence, current_ms, None, None)
+                    .await?;
+
                 // Respond with ack if configured
                 if self.config.heartbeat.respond_to_heartbeats {
-                    let ack = SystemMessage::HeartbeatAck { sequence };
-                    let ack_payload = postcard::to_allocvec(&ack)
-                        .map_err(|_| SerializationError::SerializeFailed)?;
-
-                    let envelope = Envelope::complete(
-                        self.local_address(),
-                        self.next_message_id(),
-                        MessageKind::System,
-                        &ack_payload,
-                    )
-                    .ok_or(SerializationError::BufferTooSmall)?;
-
-                    let bytes = envelope
-                        .to_bytes()
-                        .ok_or(SerializationError::BufferTooSmall)?;
-
-                    // Make sure peer is registered before sending
-                    if !self.transport.is_peer_registered(source) {
-                        self.transport.register_peer(source).await?;
-                    }
-                    self.transport.send(source, &bytes).await?;
+                    self.send_system(Some(source), &SystemMessage::HeartbeatAck { sequence })
+                        .await?;
                 }
             }
             SystemMessage::HeartbeatAck { sequence } => {
                 log::debug!("Received heartbeat ack {} from {:?}", sequence, source);
-                // TODO: Calculate RTT and update registry
+                let last = *self.last_heartbeat.lock().await;
+                if let Some((sent_sequence, sent_at)) = last {
+                    let rtt = current_ms.saturating_sub(sent_at);
+                    if sent_sequence == sequence && rtt <= self.config.heartbeat.ack_timeout_ms {
+                        let rtt = rtt.min(u16::MAX as u64) as u16;
+                        self.registry.record_rtt(&source, rtt).await?;
+                    }
+                }
             }
             SystemMessage::Discovery {
                 name,
@@ -334,7 +432,10 @@ impl<T: Transport> MeshNode<T> {
             }
             SystemMessage::PeerRequest => {
                 log::debug!("Received peer request from {:?}", source);
-                // TODO: Send peer list
+                if self.config.auto_discovery {
+                    self.send_system(Some(source), &self.discovery_message())
+                        .await?;
+                }
             }
             SystemMessage::PeerList { peers } => {
                 log::debug!("Received peer list with {} peers", peers.len());
@@ -345,45 +446,65 @@ impl<T: Transport> MeshNode<T> {
         Ok(())
     }
 
-    /// Run the main receive loop.
+    /// Run the node: receive packets, send heartbeats and detect offline peers.
     ///
-    /// This should be spawned as a background task.
-    pub async fn run_receive_loop(&self) {
-        self.running.store(true, Ordering::SeqCst);
-        let mut tick: u64 = 0;
+    /// This should be spawned as a background task. It returns after
+    /// [`stop`](Self::stop) and can then be called again.
+    pub async fn run(&self) {
+        if self.running.swap(true, Ordering::SeqCst) {
+            log::warn!("Node is already running");
+            return;
+        }
+        let _guard = RunningGuard(&self.running);
+        self.stop_signal.reset();
 
+        embassy_futures::select::select3(
+            self.receive_loop(),
+            self.heartbeat_loop(),
+            self.stop_signal.wait(),
+        )
+        .await;
+    }
+
+    async fn receive_loop(&self) {
         loop {
-            if !self.running.load(Ordering::SeqCst) {
-                break;
-            }
-
-            // Wait for next packet or stop signal
-            let received =
-                embassy_futures::select::select(self.transport.receive(), self.stop_signal.wait())
-                    .await;
-
-            match received {
-                embassy_futures::select::Either::First(Ok(data)) => {
-                    tick = tick.wrapping_add(1);
-                    if let Err(e) = self.process_received(data, tick).await {
+            match self.transport.receive().await {
+                Ok(data) => {
+                    let now = Instant::now().as_millis();
+                    if let Err(e) = self.process_received(data, now).await {
                         log::warn!("Error processing received data: {}", e);
                     }
+                    // Let heartbeats and stop() through under constant traffic
+                    embassy_futures::yield_now().await;
                 }
-                embassy_futures::select::Either::First(Err(e)) => {
+                Err(e) => {
                     log::warn!("Transport receive error: {}", e);
-                }
-                embassy_futures::select::Either::Second(_) => {
-                    // Stop signal received
-                    break;
+                    Timer::after(RECEIVE_ERROR_BACKOFF).await;
                 }
             }
         }
     }
 
-    /// Stop the mesh node.
+    async fn heartbeat_loop(&self) {
+        if self.config.auto_discovery
+            && let Err(e) = self.announce().await
+        {
+            log::warn!("Failed to announce: {}", e);
+        }
+        let interval = Duration::from_millis(self.config.heartbeat.interval_ms.max(1));
+        loop {
+            if let Err(e) = self.send_heartbeat(Instant::now().as_millis()).await {
+                log::warn!("Failed to send heartbeat: {}", e);
+            }
+            Timer::after(interval).await;
+        }
+    }
+
+    /// Stop the node. Does nothing if it isn't running.
     pub fn stop(&self) {
-        self.running.store(false, Ordering::SeqCst);
-        self.stop_signal.signal(());
+        if self.is_running() {
+            self.stop_signal.signal(());
+        }
     }
 
     /// Check if the node is running.
@@ -391,35 +512,61 @@ impl<T: Transport> MeshNode<T> {
         self.running.load(Ordering::SeqCst)
     }
 
+    /// Update peer liveness and broadcast one heartbeat.
+    ///
+    /// [`run`](Self::run) does this every heartbeat interval; `current_ms` must be on
+    /// the same clock as in [`process_received`](Self::process_received).
+    pub async fn send_heartbeat(&self, current_ms: u64) -> Result<MessageId> {
+        self.registry
+            .tick_heartbeats(current_ms, self.config.heartbeat.interval_ms)
+            .await;
+
+        let sequence = self.heartbeat_sequence.fetch_add(1, Ordering::SeqCst);
+        *self.last_heartbeat.lock().await = Some((sequence, current_ms));
+        let heartbeat = SystemMessage::Heartbeat {
+            sequence,
+            timestamp: None, // Would be set from RTC if available
+        };
+        self.send_system(None, &heartbeat).await
+    }
+
     /// Send a discovery announcement.
     pub async fn announce(&self) -> Result<MessageId> {
-        let mut name = HeaplessVec::new();
-        if let Some(n) = self.config.name {
-            let _ = name.extend_from_slice(n.as_bytes());
-        }
+        self.send_system(None, &self.discovery_message()).await
+    }
 
-        let msg = SystemMessage::Discovery {
+    fn discovery_message(&self) -> SystemMessage {
+        let mut name = HeaplessVec::new();
+        for c in self.config.name.unwrap_or_default().chars() {
+            // Names that don't fit are cut at a character boundary
+            if name
+                .extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes())
+                .is_err()
+            {
+                break;
+            }
+        }
+        SystemMessage::Discovery {
             name,
             capabilities: 0, // TODO: Define capability flags
-        };
+        }
+    }
 
+    /// Send a system message to one peer, or to everyone if `destination` is `None`.
+    async fn send_system(
+        &self,
+        destination: Option<PeerAddress>,
+        msg: &SystemMessage,
+    ) -> Result<MessageId> {
         let payload =
-            postcard::to_allocvec(&msg).map_err(|_| SerializationError::SerializeFailed)?;
-
+            postcard::to_allocvec(msg).map_err(|_| SerializationError::SerializeFailed)?;
         let message_id = self.next_message_id();
-        let envelope = Envelope::complete(
-            self.local_address(),
-            message_id,
-            MessageKind::System,
-            &payload,
-        )
-        .ok_or(SerializationError::BufferTooSmall)?;
-
-        let bytes = envelope
-            .to_bytes()
-            .ok_or(SerializationError::BufferTooSmall)?;
-        self.transport.broadcast(&bytes).await?;
-
+        let content = EnvelopeContent::Complete {
+            kind: MessageKind::System,
+            payload: HeaplessVec::from_slice(&payload)
+                .map_err(|_| SerializationError::BufferTooSmall)?,
+        };
+        self.transmit(destination, message_id, content).await?;
         Ok(message_id)
     }
 }

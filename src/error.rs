@@ -2,8 +2,8 @@
 
 use core::fmt;
 
-/// Result type alias using [`Error`] as the error type.
-pub type Result<T> = core::result::Result<T, Error>;
+/// Result type alias using [`Error`] as the default error type.
+pub type Result<T, E = Error> = core::result::Result<T, E>;
 
 /// Main error type for the r3l1nk library.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,6 +37,8 @@ impl fmt::Display for Error {
         }
     }
 }
+
+impl core::error::Error for Error {}
 
 /// Transport-specific errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,6 +120,8 @@ impl fmt::Display for PeerError {
 pub enum FragmentationError {
     /// Message too large to fragment.
     MessageTooLarge,
+    /// The transport MTU leaves no room for payload after the envelope overhead.
+    MtuTooSmall,
     /// Missing fragments in reassembly.
     MissingFragments,
     /// Invalid fragment sequence.
@@ -130,6 +134,7 @@ impl fmt::Display for FragmentationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             FragmentationError::MessageTooLarge => write!(f, "message too large"),
+            FragmentationError::MtuTooSmall => write!(f, "transport MTU too small"),
             FragmentationError::MissingFragments => write!(f, "missing fragments"),
             FragmentationError::InvalidSequence => write!(f, "invalid fragment sequence"),
             FragmentationError::ReassemblyTimeout => write!(f, "reassembly timed out"),

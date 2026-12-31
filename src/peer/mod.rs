@@ -4,13 +4,13 @@
 //!
 //! - [`PeerInfo`]: Information about a known peer
 //! - [`PeerRegistry`]: Registry for tracking all known peers
-//! - [`Peer`]: High-level async API for mesh communication
+//! - [`PeerState`]: Liveness of a peer
 //!
 //! # Heartbeat System
 //!
-//! Peers maintain liveness through periodic heartbeats. The [`HeartbeatService`]
-//! handles sending and tracking heartbeat responses.
+//! Peers maintain liveness through periodic heartbeats. [`MeshNode::run`](crate::node::MeshNode::run)
+//! sends them and marks silent peers as degraded, then offline.
 
 mod registry;
 
-pub use registry::{PeerInfo, PeerRegistry, PeerState};
+pub use registry::{PeerInfo, PeerRegistry, PeerState, Upserted};

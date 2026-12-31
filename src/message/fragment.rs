@@ -47,7 +47,14 @@ impl Fragmenter {
         kind: MessageKind,
         payload: &[u8],
     ) -> Result<Vec<Envelope>> {
+        if self.max_fragment_size == 0 {
+            return Err(FragmentationError::MtuTooSmall.into());
+        }
         if payload.len() > self.max_fragment_size {
+            // Fragments don't carry a kind; receivers treat them as data.
+            if kind != MessageKind::Data {
+                return Err(FragmentationError::MessageTooLarge.into());
+            }
             self.fragment_large(source, message_id, payload)
         } else {
             // Fits in a single packet
@@ -66,7 +73,7 @@ impl Fragmenter {
         let chunks: Vec<&[u8]> = payload.chunks(self.max_fragment_size).collect();
         let total = chunks.len();
 
-        if total > 255 {
+        if total > MAX_FRAGMENTS_PER_MESSAGE {
             return Err(FragmentationError::MessageTooLarge.into());
         }
 
@@ -78,6 +85,11 @@ impl Fragmenter {
         }
 
         Ok(envelopes)
+    }
+
+    /// Largest payload that can be sent as one message.
+    pub fn max_message_size(&self) -> usize {
+        self.max_fragment_size * MAX_FRAGMENTS_PER_MESSAGE
     }
 
     /// Get the maximum fragment data size.
@@ -92,12 +104,12 @@ impl Default for Fragmenter {
     }
 }
 
-/// Maximum number of fragments per message (limits stack usage).
+/// Maximum number of fragments per message, enforced by sender and receiver.
 /// With 220 bytes per fragment, 16 fragments = ~3.5 KB payload max.
 const MAX_FRAGMENTS_PER_MESSAGE: usize = 16;
 
-/// Maximum concurrent reassembly buffers (limits stack usage).
-/// 4 concurrent fragmentedMessages × ~3.5 KB = ~14 KB total.
+/// Maximum concurrent reassembly buffers.
+/// Bounds heap usage to 4 messages × ~3.5 KB = ~14 KB.
 const MAX_REASSEMBLY_BUFFERS: usize = 4;
 
 /// Tracks fragments for a single message being reassembled.
@@ -110,25 +122,21 @@ pub struct ReassemblyBuffer {
     /// Total number of expected fragments.
     total: u8,
     /// Received fragments (indexed by fragment number).
-    fragments: HeaplessVec<Option<HeaplessVec<u8, MAX_FRAGMENT_DATA>>, MAX_FRAGMENTS_PER_MESSAGE>,
+    fragments: Vec<Option<Vec<u8>>>,
     /// Number of fragments received.
     received_count: u8,
-    /// Tick when the first fragment was received (for timeout).
+    /// Time (ms) when the first fragment was received (for timeout).
     pub started_at: u64,
 }
 
 impl ReassemblyBuffer {
     /// Create a new reassembly buffer.
     pub fn new(message_id: MessageId, source: PeerAddress, total: u8, started_at: u64) -> Self {
-        let mut fragments = HeaplessVec::new();
-        for _ in 0..total {
-            let _ = fragments.push(None);
-        }
         Self {
             message_id,
             source,
             total,
-            fragments,
+            fragments: alloc::vec![None; total as usize],
             received_count: 0,
             started_at,
         }
@@ -153,17 +161,24 @@ impl ReassemblyBuffer {
             return Ok(self.is_complete());
         }
 
-        let mut fragment_data = HeaplessVec::new();
-        fragment_data
-            .extend_from_slice(data)
-            .map_err(|_| FragmentationError::MessageTooLarge)?;
-
         if let Some(slot) = self.fragments.get_mut(idx) {
-            *slot = Some(fragment_data);
+            *slot = Some(data.to_vec());
             self.received_count += 1;
         }
 
         Ok(self.is_complete())
+    }
+
+    /// Whether a fragment can belong to this message.
+    ///
+    /// A different total, or different data for a fragment we already hold, means
+    /// the sender restarted and is reusing the message ID.
+    fn matches(&self, index: u8, total: u8, data: &[u8]) -> bool {
+        self.total == total
+            && match self.fragments.get(index as usize) {
+                Some(Some(existing)) => existing.as_slice() == data,
+                _ => true,
+            }
     }
 
     /// Check if all fragments have been received.
@@ -205,16 +220,16 @@ impl ReassemblyBuffer {
 pub struct Reassembler {
     /// Active reassembly buffers.
     buffers: HeaplessVec<ReassemblyBuffer, MAX_REASSEMBLY_BUFFERS>,
-    /// Timeout for incomplete reassembly (in ticks).
-    timeout_ticks: u64,
+    /// Timeout for incomplete reassembly (in milliseconds).
+    timeout_ms: u64,
 }
 
 impl Reassembler {
     /// Create a new reassembler with the given timeout.
-    pub fn new(timeout_ticks: u64) -> Self {
+    pub fn new(timeout_ms: u64) -> Self {
         Self {
             buffers: HeaplessVec::new(),
-            timeout_ticks,
+            timeout_ms,
         }
     }
 
@@ -228,13 +243,24 @@ impl Reassembler {
         index: u8,
         total: u8,
         data: &[u8],
-        current_tick: u64,
+        current_ms: u64,
     ) -> Result<Option<Vec<u8>>> {
+        // Validate before allocating a buffer for it
+        if total as usize > MAX_FRAGMENTS_PER_MESSAGE {
+            return Err(FragmentationError::MessageTooLarge.into());
+        }
+        if index >= total {
+            return Err(FragmentationError::InvalidSequence.into());
+        }
+
         // Clean up timed-out buffers
-        self.cleanup_expired(current_tick);
+        self.cleanup_expired(current_ms);
 
         // Find or create buffer
-        let buffer_idx = self.find_or_create_buffer(source, message_id, total, current_tick)?;
+        let buffer_idx = self.find_or_create_buffer(source, message_id, total, current_ms);
+        if !self.buffers[buffer_idx].matches(index, total, data) {
+            self.buffers[buffer_idx] = ReassemblyBuffer::new(message_id, source, total, current_ms);
+        }
 
         // Add fragment
         let buffer = &mut self.buffers[buffer_idx];
@@ -255,27 +281,38 @@ impl Reassembler {
         source: PeerAddress,
         message_id: MessageId,
         total: u8,
-        current_tick: u64,
-    ) -> Result<usize> {
+        current_ms: u64,
+    ) -> usize {
         // Look for existing buffer
         for (i, buffer) in self.buffers.iter().enumerate() {
             if buffer.message_id == message_id && buffer.source == source {
-                return Ok(i);
+                return i;
+            }
+        }
+
+        // Out of buffers: the oldest message has most likely lost a fragment
+        if self.buffers.is_full() {
+            let oldest = self
+                .buffers
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, b)| b.started_at)
+                .map(|(i, _)| i);
+            if let Some(i) = oldest {
+                self.buffers.swap_remove(i);
             }
         }
 
         // Create new buffer
-        let buffer = ReassemblyBuffer::new(message_id, source, total, current_tick);
-        self.buffers
-            .push(buffer)
-            .map_err(|_| FragmentationError::MessageTooLarge)?;
-        Ok(self.buffers.len() - 1)
+        let buffer = ReassemblyBuffer::new(message_id, source, total, current_ms);
+        let _ = self.buffers.push(buffer); // Has room, see above
+        self.buffers.len() - 1
     }
 
-    fn cleanup_expired(&mut self, current_tick: u64) {
-        let timeout = self.timeout_ticks;
+    fn cleanup_expired(&mut self, current_ms: u64) {
+        let timeout = self.timeout_ms;
         self.buffers
-            .retain(|buf| current_tick.saturating_sub(buf.started_at) < timeout);
+            .retain(|buf| current_ms.saturating_sub(buf.started_at) < timeout);
     }
 
     /// Get the number of active reassembly buffers.

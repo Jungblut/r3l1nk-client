@@ -11,11 +11,11 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use r3l1nk_client::transport::{Transport, TransportConfig};
+//! ```
+//! use r3l1nk_client::transport::Transport;
 //!
 //! async fn example<T: Transport>(transport: &T) {
-//!     let data = b"hello mesh!";
+//!     let data = b"hello peers!";
 //!     transport.broadcast(data).await.unwrap();
 //! }
 //! ```

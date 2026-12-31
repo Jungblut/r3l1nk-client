@@ -15,11 +15,31 @@ pub const MAX_ADDRESS_LEN: usize = 16;
 /// This is protocol-agnostic - it could be a MAC address for ESP-NOW,
 /// an IP:port for gRPC, or a BLE device ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "RawPeerAddress")]
 pub struct PeerAddress {
     /// Raw address bytes.
     bytes: [u8; MAX_ADDRESS_LEN],
     /// Actual length of the address.
     len: u8,
+}
+
+/// Unvalidated wire form of [`PeerAddress`]; the length comes from the network.
+#[derive(Deserialize)]
+struct RawPeerAddress {
+    bytes: [u8; MAX_ADDRESS_LEN],
+    len: u8,
+}
+
+impl TryFrom<RawPeerAddress> for PeerAddress {
+    type Error = &'static str;
+
+    fn try_from(raw: RawPeerAddress) -> core::result::Result<Self, Self::Error> {
+        // Going through `new` also zeroes the padding, which equality relies on.
+        raw.bytes
+            .get(..raw.len as usize)
+            .and_then(PeerAddress::new)
+            .ok_or("peer address length out of range")
+    }
 }
 
 impl PeerAddress {
@@ -38,10 +58,9 @@ impl PeerAddress {
 
     /// Create a broadcast address (all 0xFF).
     pub fn broadcast() -> Self {
-        Self {
-            bytes: [0xFF; MAX_ADDRESS_LEN],
-            len: 6, // Standard broadcast for most protocols
-        }
+        let mut bytes = [0u8; MAX_ADDRESS_LEN];
+        bytes[..6].fill(0xFF); // Standard broadcast for most protocols
+        Self { bytes, len: 6 }
     }
 
     /// Get the address bytes.
@@ -51,7 +70,7 @@ impl PeerAddress {
 
     /// Check if this is a broadcast address.
     pub fn is_broadcast(&self) -> bool {
-        self.as_bytes().iter().all(|&b| b == 0xFF)
+        self.len > 0 && self.as_bytes().iter().all(|&b| b == 0xFF)
     }
 }
 
@@ -101,7 +120,7 @@ impl Default for TransportCapabilities {
 
 /// The core transport trait that all network backends must implement.
 ///
-/// This trait is object-safe and async, designed for Embassy.
+/// This trait is async and designed for Embassy.
 /// Implementations should handle protocol-specific details internally.
 pub trait Transport: Send + Sync {
     /// The error type for this transport.
@@ -115,7 +134,7 @@ pub trait Transport: Send + Sync {
 
     /// Send data to a specific peer.
     ///
-    /// The transport handles fragmentation if the data exceeds MTU.
+    /// `data` never exceeds the MTU; fragmentation happens above the transport.
     fn send(
         &self,
         destination: PeerAddress,

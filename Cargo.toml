@@ -4,21 +4,22 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 authors = ["Jungblut Robotics"]
-description = "A mesh network client library for robotic communication"
+description = "A peer-to-peer communication library for robots in direct range of each other"
 license = "MIT"
 readme = "README.md"
 repository = "https://github.com/Jungblut/r3l1nk-client"
-keywords = ["mesh", "networking", "robotics", "communication"]
+keywords = ["p2p", "networking", "robotics", "communication"]
 categories = ["network-programming", "embedded"]
 
 [features]
 default = []
-# Enable ESP-IDF transport implementation
-esp-idf = ["dep:esp-idf-svc"]
+# ESP-NOW transport for ESP32 chips. Includes the critical-section and
+# embassy-time implementations of ESP-IDF.
+esp-idf = ["dep:esp-idf-svc", "embassy-time/generic-queue-64"]
 # Host support: provides the critical-section and embassy-time implementations
 # that an embedded HAL would otherwise supply. Do not enable on a microcontroller.
 std = ["critical-section/std", "embassy-time/std", "embassy-time/generic-queue-64"]
-# Enable mock transport for testing
+# Enable mock transport and in-memory network for testing
 mock = []
 
 [dependencies]

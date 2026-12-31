@@ -1,7 +1,5 @@
 //! Peer registry for tracking known peers.
 
-use core::sync::atomic::{AtomicU64, Ordering};
-
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::mutex::Mutex;
 use heapless::Vec as HeaplessVec;
@@ -36,7 +34,7 @@ pub struct PeerInfo {
     pub state: PeerState,
     /// Human-readable name (if known).
     pub name: Option<HeaplessVec<u8, 32>>,
-    /// Last seen timestamp (in ticks).
+    /// Last seen timestamp (in milliseconds).
     pub last_seen: u64,
     /// Last heartbeat sequence number received.
     pub last_heartbeat_seq: u32,
@@ -73,9 +71,9 @@ impl PeerInfo {
         }
     }
 
-    /// Record a missed heartbeat.
-    pub fn record_missed_heartbeat(&mut self, max_missed: u8) {
-        self.missed_heartbeats = self.missed_heartbeats.saturating_add(1);
+    /// Set the number of consecutive missed heartbeats and derive the state.
+    pub fn set_missed_heartbeats(&mut self, missed: u8, max_missed: u8) {
+        self.missed_heartbeats = missed;
         if self.missed_heartbeats >= max_missed {
             self.state = PeerState::Offline;
         } else if self.missed_heartbeats > max_missed / 2 {
@@ -89,6 +87,15 @@ impl PeerInfo {
     }
 }
 
+/// What [`PeerRegistry::upsert`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Upserted {
+    /// The peer was not known before.
+    pub is_new: bool,
+    /// An offline peer that was evicted to make room.
+    pub evicted: Option<PeerAddress>,
+}
+
 /// Thread-safe registry of known peers with LRU-style eviction.
 ///
 /// When the registry is full and a new peer needs to be added,
@@ -97,8 +104,6 @@ pub struct PeerRegistry {
     peers: Mutex<CriticalSectionRawMutex, HeaplessVec<PeerInfo, MAX_PEERS>>,
     /// Threshold for missed heartbeats before marking offline.
     max_missed_heartbeats: u8,
-    /// Last registry update timestamp.
-    last_update: AtomicU64,
     /// Maximum number of peers to cache (must be <= MAX_PEERS).
     max_size: usize,
 }
@@ -112,8 +117,7 @@ impl PeerRegistry {
     pub fn new(max_missed_heartbeats: u8, max_size: usize) -> Self {
         Self {
             peers: Mutex::new(HeaplessVec::new()),
-            max_missed_heartbeats,
-            last_update: AtomicU64::new(0),
+            max_missed_heartbeats: max_missed_heartbeats.max(1),
             max_size: max_size.min(MAX_PEERS),
         }
     }
@@ -133,16 +137,22 @@ impl PeerRegistry {
         address: PeerAddress,
         timestamp: u64,
         rssi: Option<i8>,
-    ) -> Result<()> {
+    ) -> Result<Upserted> {
         let mut peers = self.peers.lock().await;
+        let mut evicted = None;
 
         if let Some(peer) = peers.iter_mut().find(|p| p.address == address) {
             peer.mark_active(timestamp, rssi);
+            Ok(Upserted {
+                is_new: false,
+                evicted,
+            })
         } else {
             // Need to add a new peer - check if we have room
             if peers.len() >= self.max_size {
                 // Try to evict the oldest offline peer
-                if !self.evict_oldest_offline(&mut peers) {
+                evicted = self.evict_oldest_offline(&mut peers);
+                if evicted.is_none() {
                     return Err(PeerError::RegistryFull.into());
                 }
             }
@@ -150,16 +160,20 @@ impl PeerRegistry {
             let mut info = PeerInfo::new(address, timestamp);
             info.mark_active(timestamp, rssi);
             peers.push(info).map_err(|_| PeerError::RegistryFull)?;
+            Ok(Upserted {
+                is_new: true,
+                evicted,
+            })
         }
-
-        self.last_update.store(timestamp, Ordering::Release);
-        Ok(())
     }
 
     /// Evict the oldest offline peer from the registry.
     ///
-    /// Returns `true` if a peer was evicted, `false` if no offline peers exist.
-    fn evict_oldest_offline(&self, peers: &mut HeaplessVec<PeerInfo, MAX_PEERS>) -> bool {
+    /// Returns the evicted address, or `None` if no offline peers exist.
+    fn evict_oldest_offline(
+        &self,
+        peers: &mut HeaplessVec<PeerInfo, MAX_PEERS>,
+    ) -> Option<PeerAddress> {
         // Find the index of the oldest offline peer (smallest last_seen)
         let oldest_offline_idx = peers
             .iter()
@@ -168,12 +182,7 @@ impl PeerRegistry {
             .min_by_key(|(_, p)| p.last_seen)
             .map(|(idx, _)| idx);
 
-        if let Some(idx) = oldest_offline_idx {
-            peers.swap_remove(idx);
-            true
-        } else {
-            false
-        }
+        oldest_offline_idx.map(|idx| peers.swap_remove(idx).address)
     }
 
     /// Get a peer by address.
@@ -221,17 +230,23 @@ impl PeerRegistry {
 
     /// Update heartbeat status for all peers.
     ///
+    /// A heartbeat counts as missed for every full `interval_ms` since the peer was
+    /// last heard from, so all nodes should use the same heartbeat interval.
     /// This should be called periodically to detect offline peers.
-    pub async fn tick_heartbeats(&self) {
+    pub async fn tick_heartbeats(&self, current_ms: u64, interval_ms: u64) {
         let mut peers = self.peers.lock().await;
         for peer in peers.iter_mut() {
             if peer.state == PeerState::Active || peer.state == PeerState::Degraded {
-                peer.record_missed_heartbeat(self.max_missed_heartbeats);
+                let missed = current_ms.saturating_sub(peer.last_seen) / interval_ms.max(1);
+                peer.set_missed_heartbeats(
+                    missed.min(u8::MAX as u64) as u8,
+                    self.max_missed_heartbeats,
+                );
             }
         }
     }
 
-    /// Record a heartbeat response from a peer.
+    /// Record a heartbeat received from a peer.
     pub async fn record_heartbeat(
         &self,
         address: &PeerAddress,
@@ -252,6 +267,17 @@ impl PeerRegistry {
             peer.rtt_ms = rtt_ms;
         }
 
+        Ok(())
+    }
+
+    /// Record a measured round-trip time.
+    pub async fn record_rtt(&self, address: &PeerAddress, rtt_ms: u16) -> Result<()> {
+        let mut peers = self.peers.lock().await;
+        let peer = peers
+            .iter_mut()
+            .find(|p| &p.address == address)
+            .ok_or(PeerError::NotFound)?;
+        peer.rtt_ms = Some(rtt_ms);
         Ok(())
     }
 
@@ -322,17 +348,17 @@ mod tests {
         registry.upsert(addr, 100, None).await.unwrap();
 
         // Miss one heartbeat
-        registry.tick_heartbeats().await;
+        registry.tick_heartbeats(1100, 1000).await;
         let peer = registry.get(&addr).await.unwrap();
         assert_eq!(peer.state, PeerState::Active);
 
         // Miss another - should be degraded
-        registry.tick_heartbeats().await;
+        registry.tick_heartbeats(2100, 1000).await;
         let peer = registry.get(&addr).await.unwrap();
         assert_eq!(peer.state, PeerState::Degraded);
 
         // Miss third - should be offline
-        registry.tick_heartbeats().await;
+        registry.tick_heartbeats(3100, 1000).await;
         let peer = registry.get(&addr).await.unwrap();
         assert_eq!(peer.state, PeerState::Offline);
     }
@@ -343,8 +369,8 @@ mod tests {
         let addr = PeerAddress::new(&[1, 2, 3, 4, 5, 6]).unwrap();
 
         registry.upsert(addr, 100, None).await.unwrap();
-        registry.tick_heartbeats().await;
-        registry.tick_heartbeats().await;
+        registry.tick_heartbeats(1100, 1000).await;
+        registry.tick_heartbeats(2100, 1000).await;
 
         let peer = registry.get(&addr).await.unwrap();
         assert_eq!(peer.state, PeerState::Degraded);
@@ -375,7 +401,7 @@ mod tests {
         assert_eq!(registry.len().await, 2);
 
         // Mark addr1 as offline (oldest by last_seen=100)
-        registry.tick_heartbeats().await;
+        registry.tick_heartbeats(1150, 1000).await;
         let peer1 = registry.get(&addr1).await.unwrap();
         assert_eq!(peer1.state, PeerState::Offline);
 
@@ -423,7 +449,7 @@ mod tests {
         registry.upsert(addr3, 300, None).await.unwrap();
 
         // Mark all as offline
-        registry.tick_heartbeats().await;
+        registry.tick_heartbeats(1300, 1000).await;
 
         // Add new peer - should evict addr1 (last_seen=100, oldest)
         registry.upsert(addr4, 400, None).await.unwrap();

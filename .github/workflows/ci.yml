@@ -18,13 +18,23 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo check
 
+  no-std:
+    name: Check 32-bit no_std target
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: riscv32imac-unknown-none-elf
+      - run: cargo check --locked --target riscv32imac-unknown-none-elf
+
   test:
     name: Test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo test --lib --features mock
+      - run: cargo test --locked
 
   fmt:
     name: Format
@@ -44,7 +54,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
-      - run: cargo clippy --features mock -- -D warnings
+      - run: cargo clippy --all-targets -- -D warnings
 
   doc:
     name: Documentation

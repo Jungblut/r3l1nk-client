@@ -5,20 +5,17 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use r3l1nk_client::node::{MeshNode, MeshNodeConfig};
-//! use r3l1nk_client::transport::mock::MockTransport;
+//! ```
+//! use r3l1nk_client::{error::Result, node::MeshNode, transport::Transport};
 //!
-//! async fn example() {
-//!     let transport = MockTransport::new(addr);
-//!     let config = MeshNodeConfig::default();
-//!     let node = MeshNode::new(transport, config);
-//!     
-//!     // Start the node
-//!     node.start().await.unwrap();
-//!     
-//!     // Send a message
-//!     node.broadcast(b"hello mesh!").await.unwrap();
+//! /// Spawn this as a background task; it returns after `node.stop()`.
+//! async fn node_task<T: Transport>(node: &MeshNode<T>) {
+//!     node.run().await;
+//! }
+//!
+//! async fn say_hello<T: Transport>(node: &MeshNode<T>) -> Result<()> {
+//!     node.broadcast(b"hello peers!").await?;
+//!     Ok(())
 //! }
 //! ```
 
@@ -28,4 +25,4 @@ mod mesh_node;
 
 pub use config::MeshNodeConfig;
 pub use heartbeat::HeartbeatConfig;
-pub use mesh_node::MeshNode;
+pub use mesh_node::{MeshNode, ReceivedMessage};
