@@ -153,6 +153,9 @@ pub enum SecurityError {
     NotAuthenticated,
     /// A certificate was rejected.
     Certificate(CertificateError),
+    /// The peer sent a malformed handshake message, or couldn't prove that it owns its
+    /// certificate.
+    HandshakeFailed,
     /// Certificates can't be checked because the current time is unknown.
     ClockUnavailable,
 }
@@ -162,6 +165,7 @@ impl fmt::Display for SecurityError {
         match self {
             SecurityError::NotAuthenticated => write!(f, "peer not authenticated"),
             SecurityError::Certificate(e) => write!(f, "invalid certificate: {}", e),
+            SecurityError::HandshakeFailed => write!(f, "handshake failed"),
             SecurityError::ClockUnavailable => write!(f, "current time unknown"),
         }
     }

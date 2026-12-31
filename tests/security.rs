@@ -1,6 +1,7 @@
 //! Certificate validation, and authenticated nodes under attack.
 //!
 //! The certificates in `tests/fixtures` were issued by OpenSSL.
+#[macro_use]
 mod common;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,70 +15,6 @@ use r3l1nk_client::prelude::*;
 use r3l1nk_client::security::verify_certificate;
 use r3l1nk_client::transport::TransportCapabilities;
 use r3l1nk_client::transport::mock::{Fate, MockNetwork, MockTransport};
-
-macro_rules! fixture {
-    ($name:expr) => {
-        include_bytes!(concat!("fixtures/", $name, ".der")).as_slice()
-    };
-}
-
-/// 2030-01-01, within the validity of all test certificates.
-const NOW: u64 = 1_893_456_000;
-const YEAR: u64 = 31_557_600;
-
-fn random(buf: &mut [u8]) {
-    getrandom::fill(buf).unwrap();
-}
-
-fn identity(n: u8) -> NodeIdentity {
-    let (certificate, key) = match n {
-        1 => (fixture!("robot1.crt"), fixture!("robot1.key")),
-        2 => (fixture!("robot2.crt"), fixture!("robot2.key")),
-        _ => (fixture!("robot3.crt"), fixture!("robot3.key")),
-    };
-    NodeIdentity::from_der(certificate, key).unwrap()
-}
-
-fn ca() -> TrustAnchor {
-    TrustAnchor::from_der(fixture!("ca.crt")).unwrap()
-}
-
-fn security(n: u8) -> SecurityConfig {
-    SecurityConfig::new(identity(n), ca(), random, || Some(NOW))
-}
-
-/// The serial number of a certificate, as an operator would revoke it.
-fn serial(certificate: &[u8], n: u8) -> Vec<u8> {
-    verify_certificate(certificate, &[ca()], &[], addr(n), NOW)
-        .unwrap()
-        .serial
-}
-
-fn secure_with(net: &MockNetwork, n: u8, config: MeshNodeConfig, security: SecurityConfig) -> Node {
-    MeshNode::new(net.join(addr(n)), config, security).unwrap()
-}
-
-fn secure(net: &MockNetwork, n: u8) -> Node {
-    secure_with(net, n, quiet(), security(n))
-}
-
-/// Let time pass from `from` to `to` ms for all nodes, with heartbeats every second.
-async fn advance(nodes: &[&Node], from: u64, to: u64) {
-    for now in (from..to).step_by(50) {
-        for node in nodes {
-            if now % 1000 == 0 {
-                node.send_heartbeat(now).await.unwrap();
-            }
-            node.poll_security(now).await;
-        }
-        // Packets take a few rounds to go back and forth
-        for _ in 0..12 {
-            for node in nodes {
-                pump(node, now).await;
-            }
-        }
-    }
-}
 
 async fn connected(a: &Node, b: &Node) -> bool {
     a.is_authenticated(&b.local_address()).await && b.is_authenticated(&a.local_address()).await
@@ -175,14 +112,14 @@ fn certificate_can_be_valid_for_a_shorter_time_than_its_ca() {
 
 #[test]
 fn revoked_certificates_are_rejected() {
-    let robot2 = serial(fixture!("robot2.crt"), 2);
+    let robot2 = serial(2);
     let check = |revoked: Vec<u8>| {
         verify_certificate(fixture!("robot2.crt"), &[ca()], &[revoked], addr(2), NOW).map(|_| ())
     };
     let with_leading_zero = [&[0], robot2.as_slice()].concat();
     assert_eq!(check(robot2), Err(CertificateError::Revoked));
     assert_eq!(check(with_leading_zero), Err(CertificateError::Revoked));
-    assert_eq!(check(serial(fixture!("robot3.crt"), 3)), Ok(()));
+    assert_eq!(check(serial(3)), Ok(()));
 }
 
 #[test]
@@ -522,8 +459,7 @@ async fn revocation_ends_the_session_and_prevents_a_new_one() {
     let (a, b) = (secure(&net, 1), secure(&net, 2));
     advance(&[&a, &b], 0, 1000).await;
     assert!(connected(&a, &b).await);
-    a.set_revoked_serials(vec![serial(fixture!("robot2.crt"), 2)])
-        .await;
+    a.set_revoked_serials(vec![serial(2)]).await;
     assert!(!a.is_authenticated(&addr(2)).await);
     b.send(addr(1), b"x").await.unwrap();
     advance(&[&a, &b], 1000, 15_000).await;

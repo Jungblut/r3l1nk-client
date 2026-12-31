@@ -12,11 +12,12 @@ use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec as HeaplessVec;
 
 use super::config::MeshNodeConfig;
+use super::shared::Shared;
 use crate::error::{FragmentationError, Result, SecurityError, SerializationError};
 use crate::message::{
     Envelope, EnvelopeContent, Fragmenter, MessageId, MessageKind, Reassembler, SystemMessage,
 };
-use crate::peer::{PeerInfo, PeerRegistry};
+use crate::peer::{EventQueue, PeerEvent, PeerInfo, PeerRegistry};
 use crate::security::{Output, Security, SecurityConfig};
 use crate::transport::{PeerAddress, ReceivedData, Transport, TransportCapabilities};
 
@@ -76,6 +77,7 @@ pub struct MeshNode<T: Transport> {
     running: AtomicBool,
     stop_signal: Signal<CriticalSectionRawMutex, ()>,
     rx_channel: Channel<CriticalSectionRawMutex, ReceivedMessage, RX_CHANNEL_CAPACITY>,
+    events: Shared<EventQueue>,
 }
 
 impl<T: Transport> MeshNode<T> {
@@ -130,6 +132,7 @@ impl<T: Transport> MeshNode<T> {
             running: AtomicBool::new(false),
             stop_signal: Signal::new(),
             rx_channel: Channel::new(),
+            events: Shared::new(EventQueue::default()),
         }
     }
 
@@ -189,12 +192,8 @@ impl<T: Transport> MeshNode<T> {
     /// Sessions with peers that are now revoked end immediately.
     pub async fn set_revoked_serials(&self, serials: Vec<Vec<u8>>) {
         if let Some(security) = &self.security {
-            let released = security.lock().await.set_revoked(serials);
-            self.apply(Output {
-                released,
-                ..Output::default()
-            })
-            .await;
+            let output = security.lock().await.set_revoked(serials);
+            self.apply(output).await;
         }
     }
 
@@ -299,6 +298,9 @@ impl<T: Transport> MeshNode<T> {
 
     /// Carry out what the security layer asks for.
     async fn apply(&self, output: Output) {
+        for event in output.events {
+            self.emit(event);
+        }
         for (peer, packet) in output.packets {
             if let Err(e) = self.transmit_raw(Some(peer), 0, packet).await {
                 log::debug!("Failed to send handshake packet to {:?}: {}", peer, e);
@@ -322,6 +324,31 @@ impl<T: Transport> MeshNode<T> {
     /// Try to receive a message without blocking.
     pub fn try_receive(&self) -> Option<ReceivedMessage> {
         self.rx_channel.try_receive().ok()
+    }
+
+    /// Wait for the next change to a peer, such as going offline.
+    ///
+    /// The latest 32 events are kept until they are read, so it's fine not to use this.
+    /// Several tasks can wait, but each event goes to only one of them.
+    pub async fn next_event(&self) -> PeerEvent {
+        self.events.wait_for(EventQueue::pop).await
+    }
+
+    /// Get the next event without waiting.
+    pub fn try_next_event(&self) -> Option<PeerEvent> {
+        self.events.with(EventQueue::pop)
+    }
+
+    /// Number of events dropped because they were not read in time.
+    ///
+    /// If this increases, compare your view of the peers with [`all_peers`](Self::all_peers)
+    /// and [`is_authenticated`](Self::is_authenticated).
+    pub fn missed_events(&self) -> u32 {
+        self.events.with(|events| events.missed())
+    }
+
+    fn emit(&self, event: PeerEvent) {
+        self.events.update(|events| events.push(event));
     }
 
     /// Get all active peers.
@@ -386,14 +413,19 @@ impl<T: Transport> MeshNode<T> {
         {
             Ok(upserted) => {
                 if let Some(evicted) = upserted.evicted {
-                    if let Some(security) = &self.security {
-                        security.lock().await.remove(&evicted);
-                    }
-                    self.apply(Output {
-                        released: alloc::vec![evicted],
-                        ..Output::default()
-                    })
-                    .await;
+                    let output = match &self.security {
+                        Some(security) => security.lock().await.remove(&evicted),
+                        None => Output {
+                            released: alloc::vec![evicted],
+                            ..Output::default()
+                        },
+                    };
+                    self.apply(output).await;
+                }
+                if upserted.is_new {
+                    self.emit(PeerEvent::Discovered(source));
+                } else if upserted.was_offline {
+                    self.emit(PeerEvent::Online(source));
                 }
                 if upserted.is_new && self.config.auto_discovery {
                     // Tell the peer our name and ask for theirs
@@ -678,9 +710,13 @@ impl<T: Transport> MeshNode<T> {
     /// [`run`](Self::run) does this every heartbeat interval; `current_ms` must be on
     /// the same clock as in [`process_received`](Self::process_received).
     pub async fn send_heartbeat(&self, current_ms: u64) -> Result<MessageId> {
-        self.registry
+        let offline = self
+            .registry
             .tick_heartbeats(current_ms, self.config.heartbeat.interval_ms)
             .await;
+        for peer in offline {
+            self.emit(PeerEvent::Offline(peer));
+        }
 
         if self.security.is_some() {
             // Lets peers that don't know us yet start a handshake

@@ -22,6 +22,7 @@
 mod config;
 mod heartbeat;
 mod mesh_node;
+mod shared;
 
 pub use config::MeshNodeConfig;
 pub use heartbeat::HeartbeatConfig;
