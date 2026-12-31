@@ -1,6 +1,8 @@
 //! Helpers shared by the integration tests.
 #![allow(dead_code)]
 
+pub mod authority;
+
 use r3l1nk_client::prelude::*;
 use r3l1nk_client::security::verify_certificate;
 use r3l1nk_client::transport::ReceivedData;

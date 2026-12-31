@@ -262,6 +262,16 @@ impl MockNetwork {
         transport
     }
 
+    /// Take the transport with this address out of range. Sending to it fails from now on.
+    pub fn leave(&self, address: PeerAddress) {
+        self.state.lock(|state| {
+            state
+                .borrow_mut()
+                .endpoints
+                .retain(|e| e.address != address)
+        });
+    }
+
     /// Decide the fate of every packet from now on. The filter must not use the network.
     pub fn set_filter(&self, filter: impl FnMut(&MockPacket) -> Fate + Send + 'static) {
         self.state
