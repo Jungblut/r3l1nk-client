@@ -262,6 +262,9 @@ impl<T: Transport> MeshNode<T> {
     /// nevertheless. Like [`send`](Self::send), this fails at once if the peer is not
     /// authenticated. Messages sent at the same time can arrive in any order.
     ///
+    /// Nodes without security need a random [`MeshNodeConfig::initial_message_id`]. Otherwise,
+    /// peers can mistake messages sent soon after a reboot for repetitions of older ones.
+    ///
     /// [`run`](Self::run) must be running, to receive the confirmation.
     pub async fn send_reliable(&self, destination: PeerAddress, data: &[u8]) -> Result<MessageId> {
         self.send_reliable_with_priority(destination, data, Priority::Normal)
@@ -288,6 +291,9 @@ impl<T: Transport> MeshNode<T> {
         for attempt in 0..self.config.reliable.max_attempts.max(1) {
             // The peer keeps the fragments it has, so every attempt fills gaps
             for packet in &packets {
+                if waiting.is_confirmed() {
+                    break; // The confirmation of the last attempt was late
+                }
                 match self
                     .transmit(Some(destination), message_id, packet.clone())
                     .await
@@ -671,6 +677,20 @@ impl<T: Transport> MeshNode<T> {
         rssi: Option<i8>,
         tracked: bool,
     ) -> Result<Option<ReceivedMessage>> {
+        let reliable = options & EnvelopeContent::OPTION_RELIABLE != 0;
+        let key = (source, message_id);
+        if reliable
+            && self
+                .accepted
+                .with(|accepted| accepted.contains(key, (index, total), data, current_ms))
+        {
+            // Our confirmation got lost. Two chances to repeat it are enough.
+            if tracked && (index == 0 || index + 1 == total) {
+                self.confirm(source, message_id).await;
+            }
+            return Ok(None);
+        }
+
         let complete = self
             .reassembler
             .lock()
@@ -692,31 +712,36 @@ impl<T: Transport> MeshNode<T> {
             },
             rssi,
         };
-        if options & EnvelopeContent::OPTION_RELIABLE == 0 {
+        if !reliable {
             self.enqueue(msg.clone());
             return Ok(Some(msg));
         }
-
-        let mut delivered = false;
-        let confirm = self.accepted.with(|accepted| {
-            accepted.check((source, message_id, &msg.payload), current_ms, || {
-                delivered = self.inbox.update(|inbox| inbox.push(msg.clone(), true));
-                delivered
-            })
-        });
-        // Peers we don't track may not have a slot in the transport
-        if confirm && tracked {
-            let ack = EnvelopeContent::Ack {
-                acked_id: message_id,
-            };
-            if let Err(e) = self
-                .transmit(Some(source), self.next_message_id(), ack)
-                .await
-            {
-                log::debug!("Failed to confirm a message, it will be repeated: {}", e);
-            }
+        if !self.inbox.update(|inbox| inbox.push(msg.clone(), true)) {
+            return Ok(None); // Without a confirmation, the peer tries again
         }
-        Ok(delivered.then_some(msg))
+        // Only the last fragment can be shorter than the others
+        let chunk = if total > 1 && index + 1 == total {
+            (msg.payload.len() - data.len()) / (total as usize - 1)
+        } else {
+            data.len()
+        };
+        self.accepted
+            .with(|accepted| accepted.add(key, (total, chunk), &msg.payload, current_ms));
+        // Peers we don't track may not have a slot in the transport
+        if tracked {
+            self.confirm(source, message_id).await;
+        }
+        Ok(Some(msg))
+    }
+
+    /// Tell a peer that we have its message.
+    async fn confirm(&self, peer: PeerAddress, message_id: MessageId) {
+        let ack = EnvelopeContent::Ack {
+            acked_id: message_id,
+        };
+        if let Err(e) = self.transmit(Some(peer), self.next_message_id(), ack).await {
+            log::debug!("Failed to confirm a message, it will be repeated: {}", e);
+        }
     }
 
     /// Queue a message for `receive`.

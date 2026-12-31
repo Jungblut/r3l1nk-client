@@ -86,6 +86,10 @@ impl Waiting<'_> {
     pub async fn confirmed(&self) {
         self.confirmed.wait().await
     }
+
+    pub fn is_confirmed(&self) -> bool {
+        self.confirmed.signaled()
+    }
 }
 
 impl Drop for Waiting<'_> {
@@ -96,50 +100,76 @@ impl Drop for Waiting<'_> {
     }
 }
 
-#[derive(PartialEq)]
-struct Key {
+/// A reliable message that we have accepted.
+struct Known {
     source: PeerAddress,
     id: MessageId,
-    /// A rebooted sender can use an ID again, for a different message.
-    digest: u64,
+    accepted_at: u64,
+    /// One per fragment. A rebooted sender can use an ID again, for a different message.
+    digests: Vec<u32>,
 }
 
 /// Reliable messages we have accepted, oldest first.
 #[derive(Default)]
-pub(super) struct Accepted(heapless::Vec<(Key, u64), REMEMBERED>);
+pub(super) struct Accepted(heapless::Vec<Known, REMEMBERED>);
 
 impl Accepted {
-    /// Accept a message if it isn't a duplicate and `accept` agrees.
+    /// Whether a fragment belongs to a message that we already have.
     ///
-    /// Returns whether it should be confirmed.
-    pub fn check(
+    /// Works for single fragments, so that a lost confirmation can be repeated without
+    /// receiving the complete message again.
+    pub fn contains(
         &mut self,
-        (source, id, payload): (PeerAddress, MessageId, &[u8]),
+        (source, id): (PeerAddress, MessageId),
+        (index, total): (u8, u8),
+        data: &[u8],
         now: u64,
-        accept: impl FnOnce() -> bool,
     ) -> bool {
         self.0
-            .retain(|(_, at)| now.saturating_sub(*at) < DUPLICATE_WINDOW_MS);
-        let digest = fnv1a(payload);
-        let key = Key { source, id, digest };
-        if self.0.iter().any(|(known, _)| *known == key) {
-            return true; // Our confirmation got lost
-        }
-        if !accept() {
+            .retain(|k| now.saturating_sub(k.accepted_at) < DUPLICATE_WINDOW_MS);
+        let Some(i) = self.0.iter().position(|k| (k.source, k.id) == (source, id)) else {
             return false;
+        };
+        let digests = &self.0[i].digests;
+        let same =
+            digests.len() == total as usize && digests.get(index as usize) == Some(&digest(data));
+        if !same {
+            self.0.remove(i);
         }
+        same
+    }
+
+    /// Remember a message of `total` fragments with `chunk` bytes each, except the last one.
+    pub fn add(
+        &mut self,
+        (source, id): (PeerAddress, MessageId),
+        (total, chunk): (u8, usize),
+        payload: &[u8],
+        now: u64,
+    ) {
+        let digests = if payload.is_empty() {
+            alloc::vec![digest(&[])]
+        } else {
+            let chunks = payload.chunks(chunk.max(1)).take(total as usize);
+            chunks.map(digest).collect()
+        };
         if self.0.is_full() {
             self.0.remove(0);
         }
-        let _ = self.0.push((key, now)); // Has room, see above
-        true
+        // Has room, see above
+        let _ = self.0.push(Known {
+            source,
+            id,
+            accepted_at: now,
+            digests,
+        });
     }
 }
 
-/// A hash to tell messages apart. Not secure, but peers can only fool themselves.
-fn fnv1a(data: &[u8]) -> u64 {
-    data.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
-        (hash ^ *byte as u64).wrapping_mul(0x100_0000_01b3)
+/// An FNV-1a hash to tell messages apart. Not secure, but peers can only fool themselves.
+fn digest(data: &[u8]) -> u32 {
+    data.iter().fold(0x811c_9dc5, |hash, byte| {
+        (hash ^ *byte as u32).wrapping_mul(0x0100_0193)
     })
 }
 
@@ -148,31 +178,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn duplicates_are_recognised_for_a_while() {
-        let source = PeerAddress::new(&[1; 6]).unwrap();
+    fn single_fragments_are_recognised_for_a_while() {
+        let message = (PeerAddress::new(&[1; 6]).unwrap(), 1);
         let mut accepted = Accepted::default();
-        let mut count = 0;
-        let mut check = |id, payload: &[u8], now| {
-            let before = count;
-            assert!(accepted.check((source, id, payload), now, || {
-                count += 1;
-                true
-            }));
-            count > before
-        };
-        assert!(check(1, b"a", 0));
-        assert!(!check(1, b"a", 29_999));
-        assert!(check(1, b"b", 29_999), "reused ID");
-        assert!(check(1, b"a", 30_000));
+        assert!(!accepted.contains(message, (0, 2), b"ab", 0));
+        accepted.add(message, (2, 2), b"abc", 0);
+        assert!(accepted.contains(message, (0, 2), b"ab", 0));
+        assert!(accepted.contains(message, (1, 2), b"c", 29_999));
+        assert!(!accepted.contains((message.0, 2), (0, 2), b"ab", 0));
+        assert!(!accepted.contains(message, (0, 2), b"ab", 30_000));
+
+        accepted.add((message.0, 3), (1, 0), b"", 0);
+        assert!(accepted.contains((message.0, 3), (0, 1), b"", 0));
     }
 
     #[test]
-    fn refused_messages_can_be_accepted_later() {
-        let message = (PeerAddress::default(), 1, &b"a"[..]);
-        let mut accepted = Accepted::default();
-        assert!(!accepted.check(message, 0, || false));
-        assert!(accepted.check(message, 0, || true));
-        assert!(accepted.check(message, 0, || unreachable!()));
+    fn reused_id_is_a_new_message() {
+        let message = (PeerAddress::default(), 1);
+        for (part, data) in [((0, 2), &b"xx"[..]), ((0, 3), b"ab"), ((2, 2), b"")] {
+            let mut accepted = Accepted::default();
+            accepted.add(message, (2, 2), b"abc", 0);
+            assert!(!accepted.contains(message, part, data, 0));
+            assert!(!accepted.contains(message, (0, 2), b"ab", 0), "forgotten");
+        }
     }
 
     #[test]
