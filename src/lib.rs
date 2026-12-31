@@ -15,7 +15,7 @@
 //! - **Peer-centric design**: All communication centers around peers that broadcast,
 //!   receive, and track each other using heartbeats
 //! - **Async from the ground up**: Built on Embassy for efficient async operation
-//! - **Protocol agnostic**: Start with ESP-NOW, or implement the `Transport` trait for others
+//! - **Protocol agnostic**: ESP-NOW and UDP, or implement the `Transport` trait for others
 //! - **Reliable when needed**: Messages can be confirmed and repeated, and urgent ones overtake
 //!   others
 //! - **Automatic fragmentation**: Large messages are transparently split and reassembled
@@ -77,7 +77,7 @@
 //!
 //! The crate is `no_std` and needs a `critical-section` implementation and an
 //! `embassy-time` driver. On a desktop, enable
-//! the `std` feature. On an ESP32 with ESP-IDF, enable `esp-idf`, which also adds the ESP-NOW
+//! the `std` feature, and `udp` for a transport that works between computers. On an ESP32 with ESP-IDF, enable `esp-idf`, which also adds the ESP-NOW
 //! transport; `examples/esp32` is a complete program. Other embedded HALs usually provide both.
 //!
 //! ## Architecture
@@ -97,7 +97,7 @@
 //!           ┌──────────────────┼──────────────────┐
 //!           │                  │                  │
 //!    ┌──────┴──────┐   ┌───────┴──────┐   ┌──────┴──────┐
-//!    │  ESP-NOW    │   │    gRPC      │   │    Mock     │
+//!    │  ESP-NOW    │   │     UDP      │   │    Mock     │
 //!    │  Transport  │   │  Transport   │   │  Transport  │
 //!    └─────────────┘   └──────────────┘   └─────────────┘
 //! ```
@@ -114,6 +114,8 @@
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
+#[cfg(feature = "udp")]
+extern crate std;
 
 pub mod error;
 pub mod message;

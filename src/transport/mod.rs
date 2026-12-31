@@ -1,7 +1,7 @@
 //! Transport layer abstraction for pluggable network backends.
 //!
 //! This module defines the core traits that any network transport must implement,
-//! allowing the mesh network to work over ESP-NOW, gRPC, BLE, or any other protocol.
+//! allowing the mesh network to work over ESP-NOW, UDP, BLE, or any other protocol.
 //!
 //! # Design Goals
 //!
@@ -26,6 +26,9 @@ pub use traits::*;
 
 #[cfg(feature = "mock")]
 pub mod mock;
+
+#[cfg(feature = "udp")]
+pub mod udp;
 
 #[cfg(all(feature = "esp-idf", target_os = "espidf"))]
 pub mod espnow;
