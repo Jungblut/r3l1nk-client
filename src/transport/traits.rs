@@ -1,8 +1,8 @@
 //! Core transport traits for network abstraction.
 
+use alloc::vec::Vec;
 use core::future::Future;
 
-use heapless::Vec as HeaplessVec;
 use serde::{Deserialize, Serialize};
 
 use crate::error::Result;
@@ -85,11 +85,11 @@ impl Default for PeerAddress {
 
 /// Received data from the transport layer.
 #[derive(Debug, Clone)]
-pub struct ReceivedData<const N: usize = 250> {
+pub struct ReceivedData {
     /// The source address of the sender.
     pub source: PeerAddress,
     /// The raw payload data.
-    pub payload: HeaplessVec<u8, N>,
+    pub payload: Vec<u8>,
     /// Received signal strength indicator (if available).
     pub rssi: Option<i8>,
 }

@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use heapless::Vec as HeaplessVec;
 
-use super::types::{Envelope, MAX_FRAGMENT_DATA, MessageId, MessageKind};
+use super::types::{Envelope, MessageId, MessageKind};
 use crate::error::{FragmentationError, Result};
 use crate::transport::PeerAddress;
 
@@ -27,7 +27,7 @@ impl Fragmenter {
     pub fn new(mtu: usize) -> Self {
         // Reserve space for envelope overhead (version, addresses, message ID, fragment metadata)
         // Conservatively estimate ~30 bytes overhead
-        let max_fragment_size = mtu.saturating_sub(30).min(MAX_FRAGMENT_DATA);
+        let max_fragment_size = mtu.saturating_sub(30);
         Self { max_fragment_size }
     }
 
@@ -58,9 +58,9 @@ impl Fragmenter {
             self.fragment_large(source, message_id, payload)
         } else {
             // Fits in a single packet
-            let envelope = Envelope::complete(source, message_id, kind, payload)
-                .ok_or(FragmentationError::MessageTooLarge)?;
-            Ok(alloc::vec![envelope])
+            Ok(alloc::vec![Envelope::complete(
+                source, message_id, kind, payload
+            )])
         }
     }
 
@@ -79,9 +79,13 @@ impl Fragmenter {
 
         let mut envelopes = Vec::with_capacity(total);
         for (index, chunk) in chunks.into_iter().enumerate() {
-            let envelope = Envelope::fragment(source, message_id, index as u8, total as u8, chunk)
-                .ok_or(FragmentationError::MessageTooLarge)?;
-            envelopes.push(envelope);
+            envelopes.push(Envelope::fragment(
+                source,
+                message_id,
+                index as u8,
+                total as u8,
+                chunk,
+            ));
         }
 
         Ok(envelopes)
@@ -105,11 +109,11 @@ impl Default for Fragmenter {
 }
 
 /// Maximum number of fragments per message, enforced by sender and receiver.
-/// With 220 bytes per fragment, 16 fragments = ~3.5 KB payload max.
+/// That allows about 3.5 KB with the packets of ESP-NOW, and 18 KB with those of UDP.
 const MAX_FRAGMENTS_PER_MESSAGE: usize = 16;
 
 /// Maximum concurrent reassembly buffers.
-/// Bounds heap usage to 4 messages × ~3.5 KB = ~14 KB.
+/// Bounds heap usage to 4 messages of the largest size, i.e. ~14 KB with ESP-NOW.
 const MAX_REASSEMBLY_BUFFERS: usize = 4;
 
 /// Tracks fragments for a single message being reassembled.

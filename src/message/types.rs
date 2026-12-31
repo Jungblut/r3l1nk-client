@@ -1,5 +1,7 @@
 //! Core message types for mesh communication.
 
+use alloc::vec::Vec;
+
 use heapless::Vec as HeaplessVec;
 use serde::{Deserialize, Serialize};
 
@@ -7,9 +9,6 @@ use crate::transport::PeerAddress;
 
 /// Maximum payload size for user data (conservative for fragmentation overhead).
 pub const MAX_PAYLOAD_SIZE: usize = 4096;
-
-/// Maximum size for a single fragment's data.
-pub const MAX_FRAGMENT_DATA: usize = 220;
 
 /// Unique identifier for a message (for deduplication and fragmentation).
 pub type MessageId = u32;
@@ -140,10 +139,7 @@ pub struct Envelope {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum EnvelopeContent {
     /// A complete message that fits in one packet.
-    Complete {
-        kind: MessageKind,
-        payload: HeaplessVec<u8, MAX_FRAGMENT_DATA>,
-    },
+    Complete { kind: MessageKind, payload: Vec<u8> },
     /// A fragment of a larger message.
     Fragment {
         /// Which fragment this is (0-indexed).
@@ -151,7 +147,7 @@ pub enum EnvelopeContent {
         /// Total number of fragments.
         total: u8,
         /// Fragment payload.
-        data: HeaplessVec<u8, MAX_FRAGMENT_DATA>,
+        data: Vec<u8>,
     },
     /// Acknowledgment of a reliable message. ID 0 only confirms a handshake.
     Ack {
@@ -174,7 +170,7 @@ pub enum EnvelopeContent {
         /// Total number of fragments.
         total: u8,
         /// Fragment payload.
-        data: HeaplessVec<u8, MAX_FRAGMENT_DATA>,
+        data: Vec<u8>,
     },
     /// Acknowledges fragments of a handshake message.
     HandshakeAck {
@@ -192,7 +188,7 @@ pub enum EnvelopeContent {
         /// Packet number, used once per session and direction.
         counter: u32,
         /// Ciphertext and authentication tag.
-        data: HeaplessVec<u8, MAX_FRAGMENT_DATA>,
+        data: Vec<u8>,
     },
     /// A data message with delivery options, or a fragment of one. Nodes built before this
     /// existed ignore it.
@@ -203,7 +199,7 @@ pub enum EnvelopeContent {
         /// the lower 4. This keeps the packet as small as [`Fragment`](Self::Fragment).
         part: u8,
         /// Fragment payload.
-        data: HeaplessVec<u8, MAX_FRAGMENT_DATA>,
+        data: Vec<u8>,
     },
 }
 
@@ -245,15 +241,16 @@ impl Envelope {
         message_id: MessageId,
         kind: MessageKind,
         payload: &[u8],
-    ) -> Option<Self> {
-        let mut p = HeaplessVec::new();
-        p.extend_from_slice(payload).ok()?;
-        Some(Self {
+    ) -> Self {
+        Self {
             version: Self::VERSION,
             source,
             message_id,
-            content: EnvelopeContent::Complete { kind, payload: p },
-        })
+            content: EnvelopeContent::Complete {
+                kind,
+                payload: payload.to_vec(),
+            },
+        }
     }
 
     /// Create a fragment envelope.
@@ -263,19 +260,17 @@ impl Envelope {
         index: u8,
         total: u8,
         data: &[u8],
-    ) -> Option<Self> {
-        let mut d = HeaplessVec::new();
-        d.extend_from_slice(data).ok()?;
-        Some(Self {
+    ) -> Self {
+        Self {
             version: Self::VERSION,
             source,
             message_id,
             content: EnvelopeContent::Fragment {
                 index,
                 total,
-                data: d,
+                data: data.to_vec(),
             },
-        })
+        }
     }
 
     /// Create an acknowledgment envelope.
@@ -289,11 +284,8 @@ impl Envelope {
     }
 
     /// Serialize this envelope to bytes.
-    pub fn to_bytes(&self) -> Option<HeaplessVec<u8, 250>> {
-        let bytes = postcard::to_allocvec(self).ok()?;
-        let mut result = HeaplessVec::new();
-        result.extend_from_slice(&bytes).ok()?;
-        Some(result)
+    pub fn to_bytes(&self) -> Option<Vec<u8>> {
+        postcard::to_allocvec(self).ok()
     }
 
     /// Deserialize an envelope from bytes.
@@ -309,7 +301,7 @@ mod tests {
     #[test]
     fn message_roundtrip() {
         let addr = PeerAddress::new(&[1, 2, 3, 4, 5, 6]).unwrap();
-        let envelope = Envelope::complete(addr, 42, MessageKind::Data, b"hello").unwrap();
+        let envelope = Envelope::complete(addr, 42, MessageKind::Data, b"hello");
 
         let bytes = envelope.to_bytes().unwrap();
         let decoded = Envelope::from_bytes(&bytes).unwrap();

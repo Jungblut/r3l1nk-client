@@ -322,9 +322,9 @@ async fn forged_replayed_and_plain_packets_are_ignored() {
         bad[i] ^= 1;
         attempts.push(bad);
     }
-    let plain = Envelope::complete(addr(1), 9, MessageKind::Data, b"stop").unwrap();
+    let plain = Envelope::complete(addr(1), 9, MessageKind::Data, b"stop");
     attempts.push(plain.to_bytes().unwrap().to_vec());
-    let fragment = Envelope::fragment(addr(1), 9, 0, 1, b"stop").unwrap();
+    let fragment = Envelope::fragment(addr(1), 9, 0, 1, b"stop");
     attempts.push(fragment.to_bytes().unwrap().to_vec());
     for bytes in attempts {
         let result = b.process_received(packet(addr(1), &bytes), 500).await;
@@ -393,7 +393,7 @@ async fn attacker_cannot_replace_an_existing_session() {
         message: 1,
         index: 0,
         total: 6,
-        data: heapless::Vec::from_slice(&[1; 200]).unwrap(),
+        data: vec![1; 200],
     };
     for (victim, source, content) in [(&a, 2, hello), (&b, 1, start)] {
         let forged = Envelope {

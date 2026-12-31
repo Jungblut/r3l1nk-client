@@ -35,8 +35,9 @@ use embassy_sync::channel::Channel;
 use super::{MAX_ADDRESS_LEN, PeerAddress, ReceivedData, Transport, TransportCapabilities};
 use crate::error::{Error, Result, TransportError};
 
-/// Same as ESP-NOW, which `Envelope` is made for.
-const MTU: usize = 250;
+/// Fits into any network without being split up by IP: IPv6 guarantees 1280 bytes, of which
+/// 48 are for IP and UDP headers and up to 19 for ours.
+const MTU: usize = 1200;
 /// Peers that can be registered.
 const MAX_PEERS: usize = 32;
 /// Peers whose location is remembered, including unregistered ones.
@@ -234,7 +235,7 @@ fn parse(datagram: &[u8]) -> Option<ReceivedData> {
     }
     Some(ReceivedData {
         source: PeerAddress::new(address)?,
-        payload: heapless::Vec::from_slice(packet).ok()?,
+        payload: (packet.len() <= MTU).then(|| packet.to_vec())?,
         rssi: None,
     })
 }

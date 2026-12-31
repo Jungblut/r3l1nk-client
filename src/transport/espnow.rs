@@ -62,13 +62,12 @@ impl EspNowTransport {
         esp_now
             .register_recv_cb(|info, data| {
                 // Longer packets can't be ours
-                if let (Some(source), Ok(payload)) = (
-                    PeerAddress::new(info.src_addr),
-                    heapless::Vec::from_slice(data),
-                ) {
+                if let Some(source) = PeerAddress::new(info.src_addr)
+                    && data.len() <= MTU
+                {
                     let _ = RECEIVED.try_send(ReceivedData {
                         source,
-                        payload,
+                        payload: data.to_vec(),
                         rssi: None,
                     });
                 }

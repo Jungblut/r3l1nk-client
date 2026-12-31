@@ -11,7 +11,7 @@ use super::handshake::{
 use super::session::Session;
 use super::{Random, SecurityConfig, VerifiedCertificate, verify_certificate};
 use crate::error::{CertificateError, FragmentationError, Result, SecurityError};
-use crate::message::{Envelope, EnvelopeContent, MAX_FRAGMENT_DATA, MessageId};
+use crate::message::{Envelope, EnvelopeContent, MessageId};
 use crate::peer::PeerEvent;
 use crate::transport::PeerAddress;
 
@@ -90,7 +90,7 @@ impl Security {
         max_peers: usize,
         stale_ms: u64,
     ) -> Result<Self> {
-        let chunk = mtu.saturating_sub(FRAGMENT_OVERHEAD).min(MAX_FRAGMENT_DATA);
+        let chunk = mtu.saturating_sub(FRAGMENT_OVERHEAD);
         if chunk * MAX_FRAGMENTS < MAX_MESSAGE_LEN {
             return Err(FragmentationError::MtuTooSmall.into());
         }
@@ -681,8 +681,7 @@ fn seal(
     Ok(EnvelopeContent::Sealed {
         session: session.id,
         counter,
-        data: heapless::Vec::from_slice(&sealed)
-            .map_err(|_| crate::error::SerializationError::BufferTooSmall)?,
+        data: sealed,
     })
 }
 

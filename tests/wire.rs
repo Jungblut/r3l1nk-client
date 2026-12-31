@@ -11,7 +11,7 @@ fn node() -> Node {
 }
 
 fn data(from: u8) -> Envelope {
-    Envelope::complete(addr(from), 0, MessageKind::Data, b"x").unwrap()
+    Envelope::complete(addr(from), 0, MessageKind::Data, b"x")
 }
 
 /// Process one packet from radio peer 2; returns whether it was delivered.
@@ -29,12 +29,12 @@ fn packet_format_is_stable() {
     let mut expected = vec![1, 2, 2, 2, 2, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 6];
     let header = expected.clone();
     expected.extend([0xAC, 0x02, 0, 0, 2, b'h', b'i']);
-    let complete = Envelope::complete(addr(2), 300, MessageKind::Data, b"hi").unwrap();
+    let complete = Envelope::complete(addr(2), 300, MessageKind::Data, b"hi");
     assert_eq!(complete.to_bytes().unwrap().as_slice(), expected);
 
     let mut expected = header;
     expected.extend([5, 1, 3, 4, 1, b'z']);
-    let fragment = Envelope::fragment(addr(2), 5, 3, 4, b"z").unwrap();
+    let fragment = Envelope::fragment(addr(2), 5, 3, 4, b"z");
     assert_eq!(fragment.to_bytes().unwrap().as_slice(), expected);
 
     let mut expected = expected[..18].to_vec();
@@ -51,7 +51,7 @@ fn urgent(id: u32, part: u8, data: &[u8]) -> Envelope {
     envelope.content = EnvelopeContent::Data {
         options: EnvelopeContent::OPTION_HIGH_PRIORITY,
         part,
-        data: heapless::Vec::from_slice(data).unwrap(),
+        data: data.to_vec(),
     };
     envelope
 }
@@ -77,12 +77,22 @@ async fn unknown_options_are_ignored() {
 
 #[test]
 fn largest_envelopes_fit_an_esp_now_packet() {
-    let fragment = Envelope::fragment(addr(2), u32::MAX, 15, 16, &[0; 220]).unwrap();
+    let fragment = Envelope::fragment(addr(2), u32::MAX, 15, 16, &[0; 220]);
     assert_eq!(fragment.to_bytes().unwrap().len(), 248);
-    let complete = Envelope::complete(addr(2), u32::MAX, MessageKind::Data, &[0; 220]).unwrap();
+    let complete = Envelope::complete(addr(2), u32::MAX, MessageKind::Data, &[0; 220]);
     assert!(complete.to_bytes().unwrap().len() <= 250);
     let urgent = urgent(u32::MAX, 0xFF, &[0; 220]);
     assert_eq!(urgent.to_bytes().unwrap().len(), 248);
+}
+
+#[test]
+fn claimed_lengths_are_not_trusted() {
+    // A packet that claims to contain gigabytes must not make us allocate them
+    let mut bytes = data(2).to_bytes().unwrap();
+    let length = bytes.len() - 2;
+    bytes.truncate(length);
+    bytes.extend([0xFF, 0xFF, 0xFF, 0xFF, 0x0F, b'x']);
+    assert!(Envelope::from_bytes(&bytes).is_none());
 }
 
 #[test]
@@ -137,14 +147,14 @@ async fn invalid_fragments_do_not_disturb_reassembly() {
         .into_iter()
         .enumerate()
     {
-        let bad = Envelope::fragment(addr(2), id as u32, index, total, b"x").unwrap();
+        let bad = Envelope::fragment(addr(2), id as u32, index, total, b"x");
         let result = node
             .process_received(packet(addr(2), &bad.to_bytes().unwrap()), 0)
             .await;
         assert!(result.is_err(), "fragment {index} of {total}");
     }
     for index in 0..2 {
-        let good = Envelope::fragment(addr(2), 0, index, 2, &[index]).unwrap();
+        let good = Envelope::fragment(addr(2), 0, index, 2, &[index]);
         let _ = accepts(&node, &good.to_bytes().unwrap()).await;
     }
     assert_eq!(inbox(&node), [[0, 1]]);
@@ -161,7 +171,6 @@ async fn random_and_mutated_packets_never_panic() {
     let samples = [
         data(2).to_bytes().unwrap(),
         Envelope::fragment(addr(2), 1, 0, 2, &[7; 50])
-            .unwrap()
             .to_bytes()
             .unwrap(),
         Envelope::ack(addr(2), 1, 2).to_bytes().unwrap(),
@@ -173,7 +182,6 @@ async fn random_and_mutated_packets_never_panic() {
             MessageKind::System,
             &[2, 3, b'b', b'o', b'b', 0],
         )
-        .unwrap()
         .to_bytes()
         .unwrap(),
     ];
@@ -193,7 +201,7 @@ async fn random_and_mutated_packets_never_panic() {
         if let Some(envelope) = Envelope::from_bytes(&bytes) {
             let _ = envelope.source.as_bytes();
             if let EnvelopeContent::Fragment { data, .. } = envelope.content {
-                assert!(data.len() <= 220);
+                assert!(data.len() <= bytes.len());
             }
         }
         let _ = node.process_received(packet(addr(2), &bytes), i).await;

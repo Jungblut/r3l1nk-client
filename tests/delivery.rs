@@ -103,6 +103,31 @@ async fn small_mtu_works_and_tiny_mtu_is_an_error() {
 }
 
 #[tokio::test]
+async fn large_packets_carry_large_messages() {
+    let net = MockNetwork::new();
+    let caps = TransportCapabilities {
+        mtu: 1200,
+        ..Default::default()
+    };
+    let large = |n| MeshNode::new_insecure(net.join_with_capabilities(addr(n), caps), quiet());
+    let (a, b, small) = (large(1), large(2), join(&net, 3, quiet()));
+    let max = a.max_message_size();
+    assert_eq!(max, 16 * 1170);
+    for len in [221, 1170, 1171, max] {
+        a.send(addr(2), &pattern(len)).await.unwrap();
+        a.send_with_priority(addr(2), &pattern(len), Priority::High)
+            .await
+            .unwrap();
+        pump(&b, 0).await;
+        assert_eq!(inbox(&b), [pattern(len), pattern(len)], "length {len}");
+    }
+    // Packet sizes may differ, as long as the receiver's transport can take them
+    small.send(addr(2), &pattern(3000)).await.unwrap();
+    pump(&b, 0).await;
+    assert_eq!(inbox(&b), [pattern(3000)]);
+}
+
+#[tokio::test]
 async fn reordered_fragments_are_reassembled() {
     let net = MockNetwork::new();
     let (a, b) = (join(&net, 1, quiet()), join(&net, 2, quiet()));

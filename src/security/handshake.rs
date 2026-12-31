@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use super::crypto::{self, DecapsulationKey, PublicKey, SharedSecret};
 use super::{NodeIdentity, Random};
-use crate::message::{EnvelopeContent, MAX_FRAGMENT_DATA};
+use crate::message::EnvelopeContent;
 use crate::transport::PeerAddress;
 
 /// Fragments of one handshake message are tracked in a `u64`.
@@ -233,16 +233,14 @@ impl Outgoing {
                 continue;
             }
             let end = self.data.len().min((i + 1) * self.chunk);
-            if let Ok(data) = heapless::Vec::from_slice(&self.data[i * self.chunk..end]) {
-                self.sent_at[i] = Some(now);
-                packets.push(EnvelopeContent::Handshake {
-                    handshake: self.handshake,
-                    message: self.message,
-                    index: i as u8,
-                    total: total as u8,
-                    data,
-                });
-            }
+            self.sent_at[i] = Some(now);
+            packets.push(EnvelopeContent::Handshake {
+                handshake: self.handshake,
+                message: self.message,
+                index: i as u8,
+                total: total as u8,
+                data: self.data[i * self.chunk..end].to_vec(),
+            });
         }
         packets
     }
@@ -250,7 +248,9 @@ impl Outgoing {
 
 /// A handshake message being received.
 pub(super) struct Incoming {
-    parts: Vec<Option<heapless::Vec<u8, MAX_FRAGMENT_DATA>>>,
+    parts: Vec<Option<Vec<u8>>>,
+    /// Total size of the parts.
+    len: usize,
 }
 
 impl Incoming {
@@ -259,6 +259,7 @@ impl Incoming {
             .contains(&(total as usize))
             .then(|| Self {
                 parts: alloc::vec![None; total as usize],
+                len: 0,
             })
     }
 
@@ -271,7 +272,12 @@ impl Incoming {
             return false;
         };
         if part.is_none() {
-            *part = heapless::Vec::from_slice(data).ok();
+            // Checked early, because the peer isn't authenticated yet
+            if self.len + data.len() > MAX_MESSAGE_LEN {
+                return false;
+            }
+            self.len += data.len();
+            *part = Some(data.to_vec());
         }
         true
     }
@@ -285,14 +291,22 @@ impl Incoming {
     /// The whole message, if it has been received completely.
     pub fn complete(&self) -> Option<Vec<u8>> {
         let parts: Option<Vec<&[u8]>> = self.parts.iter().map(|p| p.as_deref()).collect();
-        let message = parts?.concat();
-        (message.len() <= MAX_MESSAGE_LEN).then_some(message)
+        Some(parts?.concat())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oversized_messages_are_refused_while_receiving() {
+        let mut incoming = Incoming::new(64).unwrap();
+        let accepted = (0..64).filter(|i| incoming.add(*i, 64, &[0; 1200])).count();
+        assert_eq!(accepted, MAX_MESSAGE_LEN / 1200);
+        assert!(incoming.complete().is_none());
+    }
+
     use crate::error::CertificateError;
     use crate::security::{TrustAnchor, verify_certificate};
 

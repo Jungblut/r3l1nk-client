@@ -965,8 +965,7 @@ impl<T: Transport> MeshNode<T> {
         let message_id = self.next_message_id();
         let content = EnvelopeContent::Complete {
             kind: MessageKind::System,
-            payload: HeaplessVec::from_slice(&payload)
-                .map_err(|_| SerializationError::BufferTooSmall)?,
+            payload,
         };
         self.transmit(destination, message_id, content).await?;
         Ok(message_id)
@@ -1004,15 +1003,12 @@ mod tests {
         let node = make_node();
         let source = PeerAddress::new(&[6, 5, 4, 3, 2, 1]).unwrap();
 
-        let envelope = Envelope::complete(source, 42, MessageKind::Data, b"test").unwrap();
+        let envelope = Envelope::complete(source, 42, MessageKind::Data, b"test");
         let bytes = envelope.to_bytes().unwrap();
-
-        let mut payload = HeaplessVec::new();
-        payload.extend_from_slice(&bytes).unwrap();
 
         let received = ReceivedData {
             source,
-            payload,
+            payload: bytes,
             rssi: Some(-60),
         };
 

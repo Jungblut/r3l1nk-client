@@ -15,7 +15,6 @@ use core::sync::atomic::{AtomicBool, Ordering};
 use embassy_sync::blocking_mutex::Mutex;
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
-use heapless::Vec as HeaplessVec;
 
 use super::{PeerAddress, ReceivedData, Transport, TransportCapabilities};
 use crate::error::{Result, TransportError};
@@ -179,7 +178,7 @@ pub struct MockPacket {
     /// Receiver of the packet.
     pub to: PeerAddress,
     /// Raw packet contents.
-    pub data: HeaplessVec<u8, 250>,
+    pub data: Vec<u8>,
 }
 
 /// What the network does with a packet.
@@ -285,7 +284,6 @@ impl MockNetwork {
     }
 
     fn transmit(&self, from: PeerAddress, to: Option<PeerAddress>, data: &[u8]) -> Result<()> {
-        let data = HeaplessVec::from_slice(data).map_err(|_| TransportError::SendFailed)?;
         self.state.lock(|state| {
             let state = &mut *state.borrow_mut();
             let receivers: Vec<PeerAddress> = state
@@ -301,7 +299,7 @@ impl MockNetwork {
                 let packet = MockPacket {
                     from,
                     to,
-                    data: data.clone(),
+                    data: data.to_vec(),
                 };
                 match state.filter.as_mut().map_or(Fate::Deliver, |f| f(&packet)) {
                     Fate::Deliver => state.deliver(packet),
@@ -324,8 +322,7 @@ mod tests {
         let transport = MockTransport::new(addr);
 
         let source = PeerAddress::new(&[6, 5, 4, 3, 2, 1]).unwrap();
-        let mut payload = HeaplessVec::new();
-        payload.extend_from_slice(b"hello").unwrap();
+        let payload = b"hello".to_vec();
 
         transport
             .inject_receive(ReceivedData {

@@ -57,7 +57,7 @@ pub fn pattern(len: usize) -> Vec<u8> {
 pub fn packet(from: PeerAddress, bytes: &[u8]) -> ReceivedData {
     ReceivedData {
         source: from,
-        payload: heapless::Vec::from_slice(bytes).unwrap(),
+        payload: bytes.to_vec(),
         rssi: None,
     }
 }

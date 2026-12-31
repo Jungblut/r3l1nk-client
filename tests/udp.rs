@@ -72,9 +72,9 @@ async fn peers_are_reachable_once_heard() {
     assert!(a.send(addr(2), b"x").await.is_err(), "not registered");
     a.register_peer(addr(2)).await.unwrap();
     assert!(a.is_peer_registered(addr(2)));
-    a.send(addr(2), &[7; 250]).await.unwrap();
-    assert_eq!(receive(&b).await, (addr(1), vec![7; 250]));
-    assert!(a.send(addr(2), &[7; 251]).await.is_err(), "too long");
+    a.send(addr(2), &[7; 1200]).await.unwrap();
+    assert_eq!(receive(&b).await, (addr(1), vec![7; 1200]));
+    assert!(a.send(addr(2), &[7; 1201]).await.is_err(), "too long");
     a.unregister_peer(addr(2)).await.unwrap();
     assert!(!a.is_peer_registered(addr(2)));
 }
@@ -84,7 +84,7 @@ async fn foreign_and_malformed_datagrams_are_ignored() {
     let a = bind(1);
     let target = a.socket_addr().unwrap();
     let stranger = UdpSocket::bind(ANY_PORT).unwrap();
-    let too_long = [&b"R3\x01\x02"[..], &[0; 251]].concat();
+    let too_long = [&b"R3\x01\x02"[..], &[0; 1201]].concat();
     for datagram in [
         &b""[..],
         b"R",
@@ -341,7 +341,7 @@ async fn transfers_survive_a_hostile_network() {
                 let sender = 1 + (rng >> 16) as u8 % 3;
                 let mut datagram = [&b"R3\x06"[..], &[sender; 6]].concat();
                 let envelope = Envelope::complete(addr(sender), 1, MessageKind::Data, b"forged");
-                datagram.extend_from_slice(&envelope.unwrap().to_bytes().unwrap());
+                datagram.extend_from_slice(&envelope.to_bytes().unwrap());
                 let at = (rng >> 8) as usize % datagram.len();
                 datagram[at] ^= (rng >> 24) as u8 & 1;
                 attacker.send_to(&datagram, target).unwrap();
