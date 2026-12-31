@@ -147,6 +147,42 @@ pub enum EnvelopeContent {
         /// Message ID being acknowledged.
         acked_id: MessageId,
     },
+    /// Unauthenticated sign of presence, which leads to a handshake.
+    Hello {
+        /// The sender has no session with the receiver.
+        needs_session: bool,
+    },
+    /// A fragment of an authentication handshake message.
+    Handshake {
+        /// Random ID of the handshake.
+        handshake: u32,
+        /// Which handshake message this is (1 to 3).
+        message: u8,
+        /// Which fragment this is (0-indexed).
+        index: u8,
+        /// Total number of fragments.
+        total: u8,
+        /// Fragment payload.
+        data: HeaplessVec<u8, MAX_FRAGMENT_DATA>,
+    },
+    /// Acknowledges fragments of a handshake message.
+    HandshakeAck {
+        /// ID of the handshake.
+        handshake: u32,
+        /// Which handshake message this is about.
+        message: u8,
+        /// Bitmap of received fragments.
+        received: u64,
+    },
+    /// Encrypted message ID and content of any of the first three kinds.
+    Sealed {
+        /// Which keys were used.
+        session: u32,
+        /// Packet number, used once per session and direction.
+        counter: u32,
+        /// Ciphertext and authentication tag.
+        data: HeaplessVec<u8, MAX_FRAGMENT_DATA>,
+    },
 }
 
 impl Envelope {

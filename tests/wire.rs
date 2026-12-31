@@ -7,7 +7,7 @@ use r3l1nk_client::prelude::*;
 use r3l1nk_client::transport::mock::MockTransport;
 
 fn node() -> Node {
-    MeshNode::new(MockTransport::new(addr(1)), quiet())
+    MeshNode::new_insecure(MockTransport::new(addr(1)), quiet())
 }
 
 fn data(from: u8) -> Envelope {

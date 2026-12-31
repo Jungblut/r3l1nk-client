@@ -16,6 +16,8 @@ pub enum Error {
     Peer(PeerError),
     /// Message fragmentation error.
     Fragmentation(FragmentationError),
+    /// Peer authentication error.
+    Security(SecurityError),
     /// Operation timed out.
     Timeout,
     /// Channel is full, cannot send.
@@ -31,6 +33,7 @@ impl fmt::Display for Error {
             Error::Serialization(e) => write!(f, "serialization error: {}", e),
             Error::Peer(e) => write!(f, "peer error: {}", e),
             Error::Fragmentation(e) => write!(f, "fragmentation error: {}", e),
+            Error::Security(e) => write!(f, "security error: {}", e),
             Error::Timeout => write!(f, "operation timed out"),
             Error::ChannelFull => write!(f, "channel is full"),
             Error::ChannelClosed => write!(f, "channel was closed"),
@@ -139,6 +142,87 @@ impl fmt::Display for FragmentationError {
             FragmentationError::InvalidSequence => write!(f, "invalid fragment sequence"),
             FragmentationError::ReassemblyTimeout => write!(f, "reassembly timed out"),
         }
+    }
+}
+
+/// Errors of peer authentication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SecurityError {
+    /// There is no authenticated session with this peer yet. A handshake has been
+    /// requested; try again once the peer is authenticated.
+    NotAuthenticated,
+    /// A certificate was rejected.
+    Certificate(CertificateError),
+    /// Certificates can't be checked because the current time is unknown.
+    ClockUnavailable,
+}
+
+impl fmt::Display for SecurityError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            SecurityError::NotAuthenticated => write!(f, "peer not authenticated"),
+            SecurityError::Certificate(e) => write!(f, "invalid certificate: {}", e),
+            SecurityError::ClockUnavailable => write!(f, "current time unknown"),
+        }
+    }
+}
+
+/// Why a certificate or its private key was rejected.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CertificateError {
+    /// Not a valid X.509 v3 certificate in DER form, or too large.
+    Malformed,
+    /// Uses something other than ML-DSA-44.
+    UnsupportedAlgorithm,
+    /// Not issued by a trusted CA.
+    UnknownIssuer,
+    /// The CA's signature is wrong.
+    InvalidSignature,
+    /// The validity period has not started.
+    NotYetValid,
+    /// The validity period is over.
+    Expired,
+    /// The certificate has been revoked.
+    Revoked,
+    /// The certificate is not meant for this purpose.
+    InvalidUsage,
+    /// Contains a critical extension we don't know.
+    UnknownCriticalExtension,
+    /// Doesn't name exactly one valid peer address.
+    InvalidAddress,
+    /// Issued for a different peer address.
+    WrongAddress,
+    /// The private key is malformed or in an unsupported format.
+    InvalidKey,
+    /// The private key doesn't belong to the certificate.
+    KeyMismatch,
+}
+
+impl fmt::Display for CertificateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            CertificateError::Malformed => "malformed",
+            CertificateError::UnsupportedAlgorithm => "unsupported algorithm",
+            CertificateError::UnknownIssuer => "unknown issuer",
+            CertificateError::InvalidSignature => "invalid signature",
+            CertificateError::NotYetValid => "not yet valid",
+            CertificateError::Expired => "expired",
+            CertificateError::Revoked => "revoked",
+            CertificateError::InvalidUsage => "not valid for this usage",
+            CertificateError::UnknownCriticalExtension => "unknown critical extension",
+            CertificateError::InvalidAddress => "no valid peer address",
+            CertificateError::WrongAddress => "issued for a different address",
+            CertificateError::InvalidKey => "invalid private key",
+            CertificateError::KeyMismatch => "private key does not match",
+        })
+    }
+}
+
+impl core::error::Error for CertificateError {}
+
+impl From<SecurityError> for Error {
+    fn from(e: SecurityError) -> Self {
+        Error::Security(e)
     }
 }
 

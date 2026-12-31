@@ -17,7 +17,7 @@ pub fn quiet() -> MeshNodeConfig {
 }
 
 pub fn join(network: &MockNetwork, n: u8, config: MeshNodeConfig) -> Node {
-    MeshNode::new(network.join(addr(n)), config)
+    MeshNode::new_insecure(network.join(addr(n)), config)
 }
 
 /// Process everything that has arrived at `node`, as if it were `now` ms.

@@ -90,7 +90,7 @@ async fn small_mtu_works_and_tiny_mtu_is_an_error() {
             mtu,
             ..Default::default()
         };
-        MeshNode::new(net.join_with_capabilities(addr(n), caps), quiet())
+        MeshNode::new_insecure(net.join_with_capabilities(addr(n), caps), quiet())
     };
     let (a, b, tiny) = (with_mtu(1, 50), with_mtu(2, 50), with_mtu(3, 23));
     a.send(addr(2), &pattern(320)).await.unwrap();

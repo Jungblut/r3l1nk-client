@@ -143,7 +143,10 @@ impl Transport for BrokenTransport {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn broken_transport_does_not_spin_or_prevent_stop() {
-    let node = Arc::new(MeshNode::new(BrokenTransport(AtomicU32::new(0)), quiet()));
+    let node = Arc::new(MeshNode::new_insecure(
+        BrokenTransport(AtomicU32::new(0)),
+        quiet(),
+    ));
     let run = spawn(&node);
     eventually("retry", async || {
         node.transport().0.load(Ordering::SeqCst) >= 2

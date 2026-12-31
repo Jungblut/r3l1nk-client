@@ -12,11 +12,12 @@ use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec as HeaplessVec;
 
 use super::config::MeshNodeConfig;
-use crate::error::{FragmentationError, Result, SerializationError};
+use crate::error::{FragmentationError, Result, SecurityError, SerializationError};
 use crate::message::{
     Envelope, EnvelopeContent, Fragmenter, MessageId, MessageKind, Reassembler, SystemMessage,
 };
 use crate::peer::{PeerInfo, PeerRegistry};
+use crate::security::{Output, Security, SecurityConfig};
 use crate::transport::{PeerAddress, ReceivedData, Transport, TransportCapabilities};
 
 /// Channel capacity for received messages.
@@ -24,6 +25,12 @@ const RX_CHANNEL_CAPACITY: usize = 16;
 
 /// Pause after a transport receive error, so a broken transport can't starve other tasks.
 const RECEIVE_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+/// How often to retransmit handshake packets.
+const SECURITY_POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Bytes added to every packet by encryption.
+const SECURITY_OVERHEAD: usize = 28;
 
 /// Clears the running flag even if the `run` future is dropped.
 struct RunningGuard<'a>(&'a AtomicBool);
@@ -64,14 +71,44 @@ pub struct MeshNode<T: Transport> {
     /// Sequence and send time (ms) of our latest heartbeat, for RTT.
     last_heartbeat: embassy_sync::mutex::Mutex<CriticalSectionRawMutex, Option<(u32, u64)>>,
     dropped_messages: AtomicU32,
+    /// Without this, everyone in range is trusted.
+    security: Option<embassy_sync::mutex::Mutex<CriticalSectionRawMutex, Security>>,
     running: AtomicBool,
     stop_signal: Signal<CriticalSectionRawMutex, ()>,
     rx_channel: Channel<CriticalSectionRawMutex, ReceivedMessage, RX_CHANNEL_CAPACITY>,
 }
 
 impl<T: Transport> MeshNode<T> {
-    /// Create a new mesh node with the given transport and configuration.
-    pub fn new(transport: T, config: MeshNodeConfig) -> Self {
+    /// Create a node that authenticates its peers and encrypts everything it sends.
+    ///
+    /// Messages are only exchanged with peers that have a valid certificate; see
+    /// [`security`](crate::security). A broadcast is encrypted and sent to each
+    /// authenticated peer separately. Handshakes run in the background, so
+    /// [`run`](Self::run) must be running.
+    pub fn new(transport: T, config: MeshNodeConfig, security: SecurityConfig) -> Result<Self> {
+        let mtu = transport.capabilities().mtu;
+        let mut node = Self::new_insecure(transport, config);
+        let stale_ms = node
+            .config
+            .heartbeat
+            .interval_ms
+            .saturating_mul(node.config.max_missed_heartbeats.max(1) as u64);
+        node.security = Some(embassy_sync::mutex::Mutex::new(Security::new(
+            security,
+            node.local_address(),
+            mtu,
+            node.registry.max_size(),
+            stale_ms,
+        )?));
+        node.fragmenter = Fragmenter::new(mtu - SECURITY_OVERHEAD);
+        Ok(node)
+    }
+
+    /// Create a node without authentication or encryption.
+    ///
+    /// Anyone in range can read, forge and replay its messages. Outside of tests, use
+    /// [`new`](Self::new).
+    pub fn new_insecure(transport: T, config: MeshNodeConfig) -> Self {
         let capabilities = transport.capabilities();
         let fragmenter = Fragmenter::new(capabilities.mtu);
         let reassembler = Reassembler::new(config.reassembly_timeout_ms);
@@ -89,6 +126,7 @@ impl<T: Transport> MeshNode<T> {
             heartbeat_sequence: AtomicU32::new(0),
             last_heartbeat: embassy_sync::mutex::Mutex::new(None),
             dropped_messages: AtomicU32::new(0),
+            security: None,
             running: AtomicBool::new(false),
             stop_signal: Signal::new(),
             rx_channel: Channel::new(),
@@ -136,17 +174,55 @@ impl<T: Transport> MeshNode<T> {
         self.message_id_counter.fetch_add(1, Ordering::SeqCst)
     }
 
+    /// Whether messages can be exchanged with a peer securely.
+    ///
+    /// Always false for nodes created without security.
+    pub async fn is_authenticated(&self, peer: &PeerAddress) -> bool {
+        match &self.security {
+            Some(security) => security.lock().await.is_authenticated(peer),
+            None => false,
+        }
+    }
+
+    /// Replace the list of revoked certificates (serial numbers as big-endian bytes).
+    ///
+    /// Sessions with peers that are now revoked end immediately.
+    pub async fn set_revoked_serials(&self, serials: Vec<Vec<u8>>) {
+        if let Some(security) = &self.security {
+            let released = security.lock().await.set_revoked(serials);
+            self.apply(Output {
+                released,
+                ..Output::default()
+            })
+            .await;
+        }
+    }
+
     /// Broadcast data to all peers.
     ///
-    /// Large messages are automatically fragmented.
+    /// Large messages are automatically fragmented. With security enabled, this
+    /// reaches the peers that are authenticated at this time.
     pub async fn broadcast(&self, data: &[u8]) -> Result<MessageId> {
         self.send_data(None, data).await
     }
 
     /// Send data to a specific peer.
     ///
-    /// Large messages are automatically fragmented.
+    /// Large messages are automatically fragmented. With security enabled, this fails with
+    /// [`SecurityError::NotAuthenticated`] until the handshake with the peer has finished.
+    /// The first call starts it, if hearing from the peer hasn't already.
     pub async fn send(&self, destination: PeerAddress, data: &[u8]) -> Result<MessageId> {
+        if let Some(security) = &self.security {
+            let output = {
+                let mut security = security.lock().await;
+                (!security.is_authenticated(&destination))
+                    .then(|| security.connect(destination, Instant::now().as_millis()))
+            };
+            if let Some(output) = output {
+                self.apply(output).await;
+                return Err(SecurityError::NotAuthenticated.into());
+            }
+        }
         self.send_data(Some(destination), data).await
     }
 
@@ -163,7 +239,36 @@ impl<T: Transport> MeshNode<T> {
     }
 
     /// Send one packet to a peer, or to everyone if `destination` is `None`.
+    /// It is encrypted if security is enabled.
     async fn transmit(
+        &self,
+        destination: Option<PeerAddress>,
+        message_id: MessageId,
+        content: EnvelopeContent,
+    ) -> Result<()> {
+        let Some(security) = &self.security else {
+            return self.transmit_raw(destination, message_id, content).await;
+        };
+        if let Some(peer) = destination {
+            let sealed = security.lock().await.seal(&peer, message_id, &content)?;
+            return self.transmit_raw(destination, 0, sealed).await;
+        }
+        let peers = security.lock().await.authenticated();
+        for peer in peers {
+            let sealed = security.lock().await.seal(&peer, message_id, &content);
+            let result = match sealed {
+                Ok(sealed) => self.transmit_raw(Some(peer), 0, sealed).await,
+                Err(e) => Err(e),
+            };
+            // One unreachable peer must not keep the others from getting it
+            if let Err(e) = result {
+                log::warn!("Broadcast failed to reach {:?}: {}", peer, e);
+            }
+        }
+        Ok(())
+    }
+
+    async fn transmit_raw(
         &self,
         destination: Option<PeerAddress>,
         message_id: MessageId,
@@ -189,6 +294,20 @@ impl<T: Transport> MeshNode<T> {
                 self.transport.send(peer, &bytes).await
             }
             None => self.transport.broadcast(&bytes).await,
+        }
+    }
+
+    /// Carry out what the security layer asks for.
+    async fn apply(&self, output: Output) {
+        for (peer, packet) in output.packets {
+            if let Err(e) = self.transmit_raw(Some(peer), 0, packet).await {
+                log::debug!("Failed to send handshake packet to {:?}: {}", peer, e);
+            }
+        }
+        for peer in output.released {
+            if let Err(e) = self.transport.unregister_peer(peer).await {
+                log::warn!("Failed to unregister peer: {}", e);
+            }
         }
     }
 
@@ -242,12 +361,22 @@ impl<T: Transport> MeshNode<T> {
             return Ok(None);
         }
 
-        let Envelope {
-            source,
-            message_id,
-            content,
-            ..
-        } = envelope;
+        let (source, message_id, content) = match &self.security {
+            None => (envelope.source, envelope.message_id, envelope.content),
+            Some(security) => {
+                let mut output =
+                    security
+                        .lock()
+                        .await
+                        .handle(envelope.source, envelope.content, current_ms);
+                let opened = output.opened.take();
+                self.apply(output).await;
+                match opened {
+                    Some((message_id, content)) => (envelope.source, message_id, content),
+                    None => return Ok(None),
+                }
+            }
+        };
 
         // Update peer registry. If it's full we still deliver, but don't track or answer.
         let tracked = match self
@@ -256,10 +385,15 @@ impl<T: Transport> MeshNode<T> {
             .await
         {
             Ok(upserted) => {
-                if let Some(evicted) = upserted.evicted
-                    && let Err(e) = self.transport.unregister_peer(evicted).await
-                {
-                    log::warn!("Failed to unregister peer: {}", e);
+                if let Some(evicted) = upserted.evicted {
+                    if let Some(security) = &self.security {
+                        security.lock().await.remove(&evicted);
+                    }
+                    self.apply(Output {
+                        released: alloc::vec![evicted],
+                        ..Output::default()
+                    })
+                    .await;
                 }
                 if upserted.is_new && self.config.auto_discovery {
                     // Tell the peer our name and ask for theirs
@@ -306,6 +440,11 @@ impl<T: Transport> MeshNode<T> {
                 log::debug!("Received ACK for message {}", acked_id);
                 Ok(None)
             }
+            // Only used by the security layer
+            EnvelopeContent::Hello { .. }
+            | EnvelopeContent::Handshake { .. }
+            | EnvelopeContent::HandshakeAck { .. }
+            | EnvelopeContent::Sealed { .. } => Ok(None),
         }
     }
 
@@ -458,9 +597,10 @@ impl<T: Transport> MeshNode<T> {
         let _guard = RunningGuard(&self.running);
         self.stop_signal.reset();
 
-        embassy_futures::select::select3(
+        embassy_futures::select::select4(
             self.receive_loop(),
             self.heartbeat_loop(),
+            self.security_loop(),
             self.stop_signal.wait(),
         )
         .await;
@@ -482,6 +622,27 @@ impl<T: Transport> MeshNode<T> {
                     Timer::after(RECEIVE_ERROR_BACKOFF).await;
                 }
             }
+        }
+    }
+
+    async fn security_loop(&self) {
+        if self.security.is_none() {
+            return core::future::pending().await;
+        }
+        loop {
+            self.poll_security(Instant::now().as_millis()).await;
+            Timer::after(SECURITY_POLL_INTERVAL).await;
+        }
+    }
+
+    /// Retransmit handshake packets, renew keys and end expired sessions.
+    ///
+    /// [`run`](Self::run) does this several times per second; `current_ms` must be on
+    /// the same clock as in [`process_received`](Self::process_received).
+    pub async fn poll_security(&self, current_ms: u64) {
+        if let Some(security) = &self.security {
+            let output = security.lock().await.poll(current_ms);
+            self.apply(output).await;
         }
     }
 
@@ -520,6 +681,14 @@ impl<T: Transport> MeshNode<T> {
         self.registry
             .tick_heartbeats(current_ms, self.config.heartbeat.interval_ms)
             .await;
+
+        if self.security.is_some() {
+            // Lets peers that don't know us yet start a handshake
+            let hello = EnvelopeContent::Hello {
+                needs_session: false,
+            };
+            self.transmit_raw(None, 0, hello).await?;
+        }
 
         let sequence = self.heartbeat_sequence.fetch_add(1, Ordering::SeqCst);
         *self.last_heartbeat.lock().await = Some((sequence, current_ms));
@@ -579,7 +748,7 @@ mod tests {
     fn make_node() -> MeshNode<MockTransport> {
         let addr = PeerAddress::new(&[1, 2, 3, 4, 5, 6]).unwrap();
         let transport = MockTransport::new(addr);
-        MeshNode::new(transport, MeshNodeConfig::default())
+        MeshNode::new_insecure(transport, MeshNodeConfig::default())
     }
 
     #[tokio::test]
@@ -632,7 +801,7 @@ mod tests {
         let addr = PeerAddress::new(&[1, 2, 3, 4, 5, 6]).unwrap();
         let transport = MockTransport::new(addr);
         let config = MeshNodeConfig::with_name("test-robot");
-        let node = MeshNode::new(transport, config);
+        let node = MeshNode::new_insecure(transport, config);
 
         let msg_id = node.announce().await.unwrap();
         assert_eq!(msg_id, 0);
