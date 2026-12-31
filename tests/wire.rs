@@ -56,6 +56,14 @@ fn urgent(id: u32, part: u8, data: &[u8]) -> Envelope {
     envelope
 }
 
+fn reliable(id: u32, data: &[u8]) -> Envelope {
+    let mut envelope = urgent(id, 0, data);
+    if let EnvelopeContent::Data { options, .. } = &mut envelope.content {
+        *options = EnvelopeContent::OPTION_RELIABLE;
+    }
+    envelope
+}
+
 #[tokio::test]
 async fn unknown_options_are_ignored() {
     let node = node();
@@ -158,6 +166,7 @@ async fn random_and_mutated_packets_never_panic() {
             .unwrap(),
         Envelope::ack(addr(2), 1, 2).to_bytes().unwrap(),
         urgent(2, 1, &[7; 50]).to_bytes().unwrap(),
+        reliable(3, b"go").to_bytes().unwrap(),
         Envelope::complete(
             addr(2),
             1,

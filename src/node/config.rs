@@ -1,6 +1,7 @@
 //! Configuration for mesh node.
 
 use super::heartbeat::HeartbeatConfig;
+use super::reliable::ReliableConfig;
 
 /// Configuration for a mesh node.
 #[derive(Debug, Clone)]
@@ -19,11 +20,16 @@ pub struct MeshNodeConfig {
     pub reassembly_timeout_ms: u64,
     /// Drop received messages that the application hasn't read after this time (in
     /// milliseconds), e.g. because outdated positions are worse than none.
+    ///
+    /// Reliable messages are kept, because their senders know that they arrived.
     pub max_message_age_ms: Option<u64>,
+    /// How long to try to deliver reliable messages.
+    pub reliable: ReliableConfig,
     /// First message ID to use.
     ///
     /// Set this to a random number (e.g. from the hardware RNG) on every boot, so
-    /// that peers can't confuse messages from before and after a restart.
+    /// that peers can't confuse messages from before and after a restart. If it is 0, nodes
+    /// with security choose a random one themselves.
     pub initial_message_id: u32,
 }
 
@@ -37,6 +43,7 @@ impl Default for MeshNodeConfig {
             auto_discovery: true,
             reassembly_timeout_ms: 5000,
             max_message_age_ms: None,
+            reliable: ReliableConfig::default(),
             initial_message_id: 0,
         }
     }
@@ -60,6 +67,12 @@ impl MeshNodeConfig {
     /// Drop received messages that the application hasn't read after this time.
     pub fn max_message_age_ms(mut self, age: u64) -> Self {
         self.max_message_age_ms = Some(age);
+        self
+    }
+
+    /// Set how long to try to deliver reliable messages.
+    pub fn reliable(mut self, config: ReliableConfig) -> Self {
+        self.reliable = config;
         self
     }
 

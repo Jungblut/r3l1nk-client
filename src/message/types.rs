@@ -153,7 +153,7 @@ pub enum EnvelopeContent {
         /// Fragment payload.
         data: HeaplessVec<u8, MAX_FRAGMENT_DATA>,
     },
-    /// Acknowledgment.
+    /// Acknowledgment of a reliable message. ID 0 only confirms a handshake.
     Ack {
         /// Message ID being acknowledged.
         acked_id: MessageId,
@@ -210,6 +210,8 @@ pub enum EnvelopeContent {
 impl EnvelopeContent {
     /// The message has [`Priority::High`].
     pub const OPTION_HIGH_PRIORITY: u8 = 1;
+    /// The sender wants an [`Ack`](Self::Ack) once the complete message is accepted.
+    pub const OPTION_RELIABLE: u8 = 2;
 
     /// Add delivery options to a data message or a fragment of one.
     pub(crate) fn with_options(self, options: u8) -> Self {

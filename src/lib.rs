@@ -4,7 +4,8 @@
 //!
 //! Robots in direct range of each other exchange messages without a central server, with
 //! automatic peer discovery via heartbeats, and support for pluggable transport backends.
-//! Messages are not relayed between peers, and delivery is best effort.
+//! Messages are not relayed between peers. Delivery is best effort, unless you use
+//! [`send_reliable`](node::MeshNode::send_reliable).
 //!
 //! Nodes authenticate each other with certificates and encrypt all messages, using
 //! post-quantum cryptography; see [`security`].
@@ -15,6 +16,8 @@
 //!   receive, and track each other using heartbeats
 //! - **Async from the ground up**: Built on Embassy for efficient async operation
 //! - **Protocol agnostic**: Start with ESP-NOW, or implement the `Transport` trait for others
+//! - **Reliable when needed**: Messages can be confirmed and repeated, and urgent ones overtake
+//!   others
 //! - **Automatic fragmentation**: Large messages are transparently split and reassembled
 //! - **Testable**: Clean abstractions with mock implementations for easy testing
 //!
@@ -127,7 +130,9 @@ pub mod transport;
 pub mod prelude {
     pub use crate::error::{Error, Result};
     pub use crate::message::{Envelope, MeshMessage, MessageKind, Priority, SystemMessage};
-    pub use crate::node::{HeartbeatConfig, MeshNode, MeshNodeConfig, ReceivedMessage};
+    pub use crate::node::{
+        HeartbeatConfig, MeshNode, MeshNodeConfig, ReceivedMessage, ReliableConfig,
+    };
     pub use crate::peer::{PeerEvent, PeerInfo, PeerRegistry, PeerState};
     pub use crate::security::{NodeIdentity, SecurityConfig, TrustAnchor};
     pub use crate::transport::{PeerAddress, Transport, TransportCapabilities};

@@ -23,8 +23,10 @@ mod config;
 mod heartbeat;
 mod inbox;
 mod mesh_node;
+mod reliable;
 mod shared;
 
 pub use config::MeshNodeConfig;
 pub use heartbeat::HeartbeatConfig;
 pub use mesh_node::{MeshNode, ReceivedMessage};
+pub use reliable::ReliableConfig;
