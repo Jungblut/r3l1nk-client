@@ -546,3 +546,95 @@ async fn overload_is_counted_and_reliable_messages_survive_it() {
     })
     .await;
 }
+
+/// Robots of a group with certificates from the same authority.
+fn group(number: u16, members: std::ops::RangeInclusive<u8>) -> Vec<MeshNode<UdpTransport>> {
+    let authority = common::authority::Authority::new("UDP group");
+    let robot = |n| {
+        let security = authority.security(addr(n), n as u32);
+        MeshNode::new(discover(n, number), config(), security).unwrap()
+    };
+    members.map(robot).collect()
+}
+
+#[tokio::test]
+async fn group_finds_each_other_and_everyone_talks_to_everyone() {
+    const COUNT: u8 = 5;
+    let nodes = group(6, 1..=6);
+    let everyone = async {
+        all(nodes.iter().map(|node| async {
+            for _ in 0..5 {
+                while !matches!(node.next_event().await, PeerEvent::Authenticated(_)) {}
+            }
+        }))
+        .await;
+        let send = all(nodes.iter().map(|node| async {
+            let from = node.local_address();
+            for i in 0..COUNT {
+                for other in nodes.iter().filter(|n| n.local_address() != from) {
+                    let mut data = pattern(1 + i as usize * 1000);
+                    data[0] = i;
+                    let to = other.local_address();
+                    node.send_reliable(to, &data).await.unwrap();
+                }
+            }
+        }));
+        let receive = all(nodes.iter().map(|node| async {
+            let mut next = [0; 7];
+            for _ in 0..5 * COUNT {
+                let message = node.receive().await.unwrap();
+                let next = &mut next[message.source.as_bytes()[0] as usize];
+                assert_eq!(message.payload[0], *next, "lost, repeated or out of order");
+                assert!(message.payload[1..] == pattern(1 + *next as usize * 1000)[1..]);
+                *next += 1;
+            }
+        }));
+        tokio::join!(send, receive);
+        for node in &nodes {
+            assert!(node.try_receive().is_none());
+        }
+    };
+    tokio::select! {
+        result = timeout(Duration::from_secs(30), everyone) => result.expect("timed out"),
+        _ = all(nodes.iter().map(|n| n.run())) => unreachable!(),
+    }
+}
+
+/// Wait for all futures.
+async fn all<F: Future>(futures: impl Iterator<Item = F>) {
+    let mut futures: Vec<_> = futures.map(Box::pin).collect();
+    std::future::poll_fn(|cx| {
+        futures.retain_mut(|f| f.as_mut().poll(cx).is_pending());
+        match futures.is_empty() {
+            true => std::task::Poll::Ready(()),
+            false => std::task::Poll::Pending,
+        }
+    })
+    .await
+}
+
+#[tokio::test]
+async fn strangers_can_not_crowd_out_the_peers() {
+    let (a, b) = pair();
+    let target = b.socket_addr().unwrap();
+    let (a, b) = (node(1, a), node(2, b));
+    with_running(&a, &b, async {
+        tokio::join!(authenticated(&a, 2), authenticated(&b, 1));
+        // Many more invented addresses than anyone remembers
+        let stranger = UdpSocket::bind(ANY_PORT).unwrap();
+        for i in 0..500u16 {
+            let [high, low] = i.to_be_bytes();
+            let datagram = [b'R', b'3', 6, 9, 9, 9, 9, high, low, 1, 2, 3];
+            stranger.send_to(&datagram, target).unwrap();
+            if i % 50 == 0 {
+                sleep(Duration::from_millis(5)).await;
+            }
+        }
+        b.send_reliable(addr(1), b"still there?").await.unwrap();
+        a.send_reliable(addr(2), b"yes").await.unwrap();
+        assert_eq!(a.receive().await.unwrap().payload, b"still there?");
+        assert_eq!(b.receive().await.unwrap().payload, b"yes");
+        assert_eq!(b.active_peers().await.len(), 1);
+    })
+    .await;
+}
