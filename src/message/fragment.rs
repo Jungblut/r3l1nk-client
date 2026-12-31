@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 
 use heapless::Vec as HeaplessVec;
 
-use super::types::{Envelope, MessageId, MessageKind, MAX_FRAGMENT_DATA};
+use super::types::{Envelope, MAX_FRAGMENT_DATA, MessageId, MessageKind};
 use crate::error::{FragmentationError, Result};
 use crate::transport::PeerAddress;
 
