@@ -8,7 +8,7 @@ Two programs that find each other and say hello, on one computer or in the same 
 
 ```sh
 cargo new hello-robot && cd hello-robot
-cargo add r3l1nk-client --git https://github.com/Jungblut/r3l1nk-client --features udp,std
+cargo add r3l1nk-client --features udp,std
 cargo add tokio --features macros,rt,time
 ```
 
@@ -125,4 +125,5 @@ The keys in `tests/fixtures` are public: never use them on a robot.
 
 ## Development
 
-`cargo test` runs everything, including the integration tests in `tests/` and the quick start above.
+`cargo test` runs everything, including the integration tests in `tests/` and the code above.
+[DEVELOPMENT.md](DEVELOPMENT.md) explains how to publish a new version.
