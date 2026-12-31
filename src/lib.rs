@@ -18,6 +18,8 @@
 //! - **Protocol agnostic**: ESP-NOW and UDP, or implement the `Transport` trait for others
 //! - **Reliable when needed**: Messages can be confirmed and repeated, and urgent ones overtake
 //!   others
+//! - **Typed messages**: Send your own structs and enums, and receive each kind where it is
+//!   needed
 //! - **Automatic fragmentation**: Large messages are transparently split and reassembled
 //! - **Testable**: Clean abstractions with mock implementations for easy testing
 //!
@@ -136,7 +138,10 @@ struct Readme;
 /// ```
 pub mod prelude {
     pub use crate::error::{Error, Result};
-    pub use crate::message::{Envelope, MeshMessage, MessageKind, Priority, SystemMessage};
+    pub use crate::message::{
+        Channel, Envelope, MeshMessage, Message, MessageKind, Priority, Received, SendOptions,
+        SystemMessage,
+    };
     pub use crate::node::{
         HeartbeatConfig, MeshNode, MeshNodeConfig, ReceivedMessage, ReliableConfig,
     };

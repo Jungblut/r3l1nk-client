@@ -69,8 +69,31 @@ To authenticate and encrypt, give each robot a certificate and use `MeshNode::ne
 
 - `send` and `broadcast` are best effort. `send_reliable` repeats a message until the peer confirms
   that it has it, and delivers it once.
-- `send_with_priority` and its siblings let urgent messages, like an emergency stop, overtake
+- `send_with` and its siblings take a priority. Urgent messages, like an emergency stop, overtake
   others that the receiver has not read yet.
+- `send_typed`, `send_reliable_typed` and `broadcast_typed` send your own types:
+
+  ```rust,no_run
+  use r3l1nk_client::prelude::*;
+  use serde::{Deserialize, Serialize};
+
+  #[derive(Serialize, Deserialize)]
+  struct Drive {
+      left: f32,
+      right: f32,
+  }
+
+  impl Message for Drive {
+      const CHANNEL: Channel = 1; // Different for every type
+  }
+
+  async fn follow<T: Transport>(node: &MeshNode<T>, peer: PeerAddress) -> Result<()> {
+      node.send_reliable_typed(peer, &Drive { left: 0.5, right: 0.5 }).await?;
+      let order = node.receive_typed::<Drive>().await?; // Leaves other types in the queue
+      println!("{:?}: {} {}", order.source, order.value.left, order.value.right);
+      Ok(())
+  }
+  ```
 - If the application reads too slowly, the oldest unconfirmed messages are dropped. Set
   `max_message_age_ms` to also drop outdated ones.
 - `next_event` tells when a peer appears, goes offline, is authenticated or is rejected.

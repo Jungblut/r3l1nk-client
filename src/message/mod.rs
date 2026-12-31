@@ -7,6 +7,7 @@
 //!
 //! - [`MeshMessage`]: High-level message wrapper with automatic fragmentation
 //! - [`EnvelopeContent::Fragment`]: Individual packet fragment for transmission
+//! - [`Message`]: Trait for your own message types
 //! - [`Envelope`]: Wire format for all protocol messages
 //!
 //! # Fragmentation
@@ -15,7 +16,10 @@
 //! the transport's MTU. The [`Fragmenter`] and [`Reassembler`] handle this transparently.
 
 mod fragment;
+mod typed;
 mod types;
 
 pub use fragment::{Fragmenter, Reassembler, ReassemblyBuffer};
+pub(crate) use typed::decode;
+pub use typed::{Channel, Message, Received, SendOptions};
 pub use types::*;

@@ -19,6 +19,12 @@ macro_rules! fixture {
     };
 }
 
+/// Options of an urgent message.
+pub const URGENT: SendOptions = SendOptions {
+    priority: Priority::High,
+    channel: 0,
+};
+
 pub type Node = MeshNode<MockTransport>;
 
 pub fn addr(n: u8) -> PeerAddress {

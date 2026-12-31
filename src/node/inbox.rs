@@ -4,7 +4,7 @@ use embassy_time::{Duration, Instant};
 use heapless::Vec as HeaplessVec;
 
 use super::mesh_node::ReceivedMessage;
-use crate::message::Priority;
+use crate::message::{Channel, Priority};
 
 /// Messages kept per priority.
 const NORMAL_CAPACITY: usize = 16;
@@ -34,8 +34,10 @@ impl<const N: usize> Lane<N> {
         dropped
     }
 
-    fn pop(&mut self) -> Option<ReceivedMessage> {
-        (!self.0.is_empty()).then(|| self.0.remove(0).message)
+    fn pop(&mut self, channel: Option<Channel>) -> Option<ReceivedMessage> {
+        let wanted = |e: &Entry| channel.is_none_or(|c| c == e.message.channel);
+        let i = self.0.iter().position(wanted)?;
+        Some(self.0.remove(i).message)
     }
 
     /// Returns the number of messages dropped.
@@ -88,12 +90,13 @@ impl Inbox {
         !refused
     }
 
-    pub fn pop(&mut self) -> Option<ReceivedMessage> {
+    /// Take the next message, of one channel or of any.
+    pub fn pop(&mut self, channel: Option<Channel>) -> Option<ReceivedMessage> {
         if let Some(max_age) = self.max_age {
             let expired = self.high.expire(max_age) + self.normal.expire(max_age);
             self.dropped = self.dropped.wrapping_add(expired);
         }
-        self.high.pop().or_else(|| self.normal.pop())
+        self.high.pop(channel).or_else(|| self.normal.pop(channel))
     }
 
     pub fn dropped(&self) -> u32 {

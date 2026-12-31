@@ -115,9 +115,7 @@ async fn large_packets_carry_large_messages() {
     assert_eq!(max, 16 * 1170);
     for len in [221, 1170, 1171, max] {
         a.send(addr(2), &pattern(len)).await.unwrap();
-        a.send_with_priority(addr(2), &pattern(len), Priority::High)
-            .await
-            .unwrap();
+        a.send_with(addr(2), &pattern(len), URGENT).await.unwrap();
         pump(&b, 0).await;
         assert_eq!(inbox(&b), [pattern(len), pattern(len)], "length {len}");
     }
@@ -306,13 +304,8 @@ async fn urgent_messages_come_first_and_are_not_displaced() {
     let net = MockNetwork::new();
     let (a, b) = (join(&net, 1, quiet()), join(&net, 2, quiet()));
     a.send(addr(2), b"before").await.unwrap();
-    let id = a
-        .send_with_priority(addr(2), &pattern(1000), Priority::High)
-        .await
-        .unwrap();
-    a.broadcast_with_priority(b"stop", Priority::High)
-        .await
-        .unwrap();
+    let id = a.send_with(addr(2), &pattern(1000), URGENT).await.unwrap();
+    a.broadcast_with(b"stop", URGENT).await.unwrap();
     for i in 0..40 {
         a.send(addr(2), &[i]).await.unwrap();
     }
@@ -334,9 +327,7 @@ async fn urgent_messages_of_every_size_arrive_intact() {
     let net = MockNetwork::new();
     let (a, b) = (join(&net, 1, quiet()), join(&net, 2, quiet()));
     for len in [0, 1, 220, 221, 440, 441, a.max_message_size()] {
-        a.send_with_priority(addr(2), &pattern(len), Priority::High)
-            .await
-            .unwrap();
+        a.send_with(addr(2), &pattern(len), URGENT).await.unwrap();
         pump(&b, 0).await;
         assert_eq!(inbox(&b), [pattern(len)], "length {len}");
     }

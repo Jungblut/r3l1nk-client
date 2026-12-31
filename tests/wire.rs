@@ -75,6 +75,35 @@ async fn unknown_options_are_ignored() {
     assert!(!accepts(&node, &envelope.to_bytes().unwrap()).await);
 }
 
+#[tokio::test]
+async fn channel_is_the_first_byte_of_the_message() {
+    let node = node();
+    let mut envelope = urgent(1, 0, &[9, b'h', b'i']);
+    let set = |envelope: &mut Envelope, bits, bytes: &[u8]| {
+        if let EnvelopeContent::Data { options, data, .. } = &mut envelope.content {
+            (*options, *data) = (bits, bytes.to_vec());
+        }
+    };
+    set(
+        &mut envelope,
+        EnvelopeContent::OPTION_CHANNEL,
+        &[9, b'h', b'i'],
+    );
+    assert!(accepts(&node, &envelope.to_bytes().unwrap()).await);
+    let msg = node.try_receive().unwrap();
+    assert_eq!((msg.channel, &msg.payload[..]), (9, &b"hi"[..]));
+
+    // Promises a channel, but is empty
+    for reliable in [0, EnvelopeContent::OPTION_RELIABLE] {
+        set(
+            &mut envelope,
+            EnvelopeContent::OPTION_CHANNEL | reliable,
+            &[],
+        );
+        assert!(!accepts(&node, &envelope.to_bytes().unwrap()).await);
+    }
+}
+
 #[test]
 fn largest_envelopes_fit_an_esp_now_packet() {
     let fragment = Envelope::fragment(addr(2), u32::MAX, 15, 16, &[0; 220]);

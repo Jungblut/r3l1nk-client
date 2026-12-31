@@ -150,7 +150,7 @@ async fn confirmed_messages_are_never_displaced() {
             a.send(addr(2), b"noise").await.unwrap();
         }
         // The peer's queue is full, but not the one for urgent messages
-        let urgent = a.send_reliable_with_priority(addr(2), b"stop", Priority::High);
+        let urgent = a.send_reliable_with(addr(2), b"stop", URGENT);
         urgent.await.unwrap();
         let waits = a.send_reliable(addr(2), &[16]);
         let reads = async {
@@ -415,10 +415,7 @@ async fn urgent_and_reliable_messages_of_every_size_are_encrypted_and_intact() {
         while a.next_event().await != PeerEvent::Authenticated(addr(2)) {}
         for len in [0, 1, 191, 192, 193, 384, 385, a.max_message_size()] {
             let data = pattern(len);
-            let id = a
-                .send_reliable_with_priority(addr(2), &data, Priority::High)
-                .await
-                .unwrap();
+            let id = a.send_reliable_with(addr(2), &data, URGENT).await.unwrap();
             let msg = b.receive().await.unwrap();
             assert_eq!((msg.id, msg.priority), (id, Priority::High));
             assert_eq!(msg.payload, data, "length {len}");

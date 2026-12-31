@@ -16,8 +16,8 @@ use super::reliable::{Accepted, MAX_SEND_TIME, Unconfirmed};
 use super::shared::Shared;
 use crate::error::{Error, FragmentationError, Result, SecurityError, SerializationError};
 use crate::message::{
-    Envelope, EnvelopeContent, Fragmenter, MessageId, MessageKind, Priority, Reassembler,
-    SystemMessage,
+    Channel, Envelope, EnvelopeContent, Fragmenter, Message, MessageId, MessageKind, Priority,
+    Reassembler, Received, SendOptions, SystemMessage, decode,
 };
 use crate::peer::{EventQueue, PeerEvent, PeerInfo, PeerRegistry};
 use crate::security::{Output, Security, SecurityConfig};
@@ -32,11 +32,21 @@ const SECURITY_POLL_INTERVAL: Duration = Duration::from_millis(50);
 /// Bytes added to every packet by encryption.
 const SECURITY_OVERHEAD: usize = 28;
 
-fn priority_option(priority: Priority) -> u8 {
-    match priority {
+/// The `OPTION_` constants for these options.
+fn option_bits(options: SendOptions) -> u8 {
+    let priority = match options.priority {
         Priority::Normal => 0,
         Priority::High => EnvelopeContent::OPTION_HIGH_PRIORITY,
-    }
+    };
+    let channel = match options.channel {
+        0 => 0,
+        _ => EnvelopeContent::OPTION_CHANNEL,
+    };
+    priority | channel
+}
+
+fn encode<M: Message>(message: &M) -> Result<Vec<u8>> {
+    postcard::to_allocvec(message).map_err(|_| SerializationError::SerializeFailed.into())
 }
 
 /// Clears the running flag even if the `run` future is dropped.
@@ -61,9 +71,23 @@ pub struct ReceivedMessage {
     pub payload: Vec<u8>,
     /// How urgent the sender considers the message.
     pub priority: Priority,
+    /// What kind of message it is. 0 unless the sender has set it.
+    pub channel: Channel,
     /// Signal strength of the last packet of the message in dBm, if the transport can measure
     /// it. See [`PeerInfo::rssi`].
     pub rssi: Option<i8>,
+}
+
+impl ReceivedMessage {
+    /// Decode a message that was sent with [`MeshNode::send_typed`] or its siblings.
+    ///
+    /// Fails with [`SerializationError::WrongChannel`] if it is of another type.
+    pub fn decode<M: Message>(&self) -> Result<M> {
+        if self.channel != M::CHANNEL {
+            return Err(SerializationError::WrongChannel.into());
+        }
+        decode(&self.payload)
+    }
 }
 
 /// High-level mesh network node.
@@ -168,6 +192,7 @@ impl<T: Transport> MeshNode<T> {
     }
 
     /// Largest payload accepted by [`send`](Self::send) and [`broadcast`](Self::broadcast).
+    /// Messages on a channel other than 0, including all typed ones, can have one byte less.
     pub fn max_message_size(&self) -> usize {
         self.fragmenter.max_message_size()
     }
@@ -219,16 +244,18 @@ impl<T: Transport> MeshNode<T> {
     /// Large messages are automatically fragmented. With security enabled, this
     /// reaches the peers that are authenticated at this time.
     pub async fn broadcast(&self, data: &[u8]) -> Result<MessageId> {
-        self.send_data(None, data, Priority::Normal).await
+        self.send_data(None, data, SendOptions::new()).await
     }
 
-    /// Like [`broadcast`](Self::broadcast), with a priority.
-    pub async fn broadcast_with_priority(
-        &self,
-        data: &[u8],
-        priority: Priority,
-    ) -> Result<MessageId> {
-        self.send_data(None, data, priority).await
+    /// Like [`broadcast`](Self::broadcast), with options.
+    pub async fn broadcast_with(&self, data: &[u8], options: SendOptions) -> Result<MessageId> {
+        self.send_data(None, data, options).await
+    }
+
+    /// Like [`broadcast`](Self::broadcast), for a [`Message`].
+    pub async fn broadcast_typed<M: Message>(&self, message: &M) -> Result<MessageId> {
+        self.broadcast_with(&encode(message)?, SendOptions::of::<M>())
+            .await
     }
 
     /// Send data to a specific peer.
@@ -237,19 +264,28 @@ impl<T: Transport> MeshNode<T> {
     /// [`SecurityError::NotAuthenticated`] until the handshake with the peer has finished.
     /// The first call starts it, if hearing from the peer hasn't already.
     pub async fn send(&self, destination: PeerAddress, data: &[u8]) -> Result<MessageId> {
-        self.send_with_priority(destination, data, Priority::Normal)
-            .await
+        self.send_with(destination, data, SendOptions::new()).await
     }
 
-    /// Like [`send`](Self::send), with a priority.
-    pub async fn send_with_priority(
+    /// Like [`send`](Self::send), with options.
+    pub async fn send_with(
         &self,
         destination: PeerAddress,
         data: &[u8],
-        priority: Priority,
+        options: SendOptions,
     ) -> Result<MessageId> {
         self.require_session(destination).await?;
-        self.send_data(Some(destination), data, priority).await
+        self.send_data(Some(destination), data, options).await
+    }
+
+    /// Like [`send`](Self::send), for a [`Message`].
+    pub async fn send_typed<M: Message>(
+        &self,
+        destination: PeerAddress,
+        message: &M,
+    ) -> Result<MessageId> {
+        self.send_with(destination, &encode(message)?, SendOptions::of::<M>())
+            .await
     }
 
     /// Send data to a specific peer, and wait until it confirms that it has the message.
@@ -268,24 +304,33 @@ impl<T: Transport> MeshNode<T> {
     ///
     /// [`run`](Self::run) must be running, to receive the confirmation.
     pub async fn send_reliable(&self, destination: PeerAddress, data: &[u8]) -> Result<MessageId> {
-        self.send_reliable_with_priority(destination, data, Priority::Normal)
+        self.send_reliable_with(destination, data, SendOptions::new())
             .await
     }
 
-    /// Like [`send_reliable`](Self::send_reliable), with a priority.
-    pub async fn send_reliable_with_priority(
+    /// Like [`send_reliable`](Self::send_reliable), for a [`Message`].
+    pub async fn send_reliable_typed<M: Message>(
+        &self,
+        destination: PeerAddress,
+        message: &M,
+    ) -> Result<MessageId> {
+        self.send_reliable_with(destination, &encode(message)?, SendOptions::of::<M>())
+            .await
+    }
+
+    /// Like [`send_reliable`](Self::send_reliable), with options.
+    pub async fn send_reliable_with(
         &self,
         destination: PeerAddress,
         data: &[u8],
-        priority: Priority,
+        options: SendOptions,
     ) -> Result<MessageId> {
         self.require_session(destination).await?;
         let message_id = match self.next_message_id() {
             0 => self.next_message_id(), // Handshakes acknowledge ID 0
             id => id,
         };
-        let options = priority_option(priority) | EnvelopeContent::OPTION_RELIABLE;
-        let packets = self.packets(message_id, data, options)?;
+        let packets = self.packets(message_id, data, options, EnvelopeContent::OPTION_RELIABLE)?;
 
         let waiting = self.unconfirmed.add(destination, message_id);
         let give_up_at = Instant::now() + MAX_SEND_TIME;
@@ -336,13 +381,27 @@ impl<T: Transport> MeshNode<T> {
     }
 
     /// Split a message into packets.
-    fn packets(&self, id: MessageId, data: &[u8], options: u8) -> Result<Vec<EnvelopeContent>> {
+    fn packets(
+        &self,
+        id: MessageId,
+        data: &[u8],
+        options: SendOptions,
+        more_bits: u8,
+    ) -> Result<Vec<EnvelopeContent>> {
+        let bits = option_bits(options) | more_bits;
+        let with_channel;
+        let data = if options.channel == 0 {
+            data
+        } else {
+            with_channel = [&[options.channel], data].concat();
+            &with_channel
+        };
         let envelopes =
             self.fragmenter
                 .fragment(self.local_address(), id, MessageKind::Data, data)?;
         Ok(envelopes
             .into_iter()
-            .map(|e| e.content.with_options(options))
+            .map(|e| e.content.with_options(bits))
             .collect())
     }
 
@@ -350,10 +409,10 @@ impl<T: Transport> MeshNode<T> {
         &self,
         destination: Option<PeerAddress>,
         data: &[u8],
-        priority: Priority,
+        options: SendOptions,
     ) -> Result<MessageId> {
         let message_id = self.next_message_id();
-        for packet in self.packets(message_id, data, priority_option(priority))? {
+        for packet in self.packets(message_id, data, options, 0)? {
             self.transmit(destination, message_id, packet).await?;
         }
         Ok(message_id)
@@ -444,12 +503,44 @@ impl<T: Transport> MeshNode<T> {
     /// The latest 16 messages of normal and 8 of high priority are kept until they are read;
     /// newer ones then displace the oldest of the same priority, except reliable ones.
     pub async fn receive(&self) -> Result<ReceivedMessage> {
-        Ok(self.inbox.wait_for(Inbox::pop).await)
+        Ok(self.inbox.wait_for(|inbox| inbox.pop(None)).await)
+    }
+
+    /// Receive the next message of one type, and leave the others for somebody else.
+    ///
+    /// Several tasks can each wait for another type. Make sure that somebody receives every
+    /// type that peers send: unread messages take up space in the queue, and unread reliable ones
+    /// keep further reliable messages from being accepted.
+    ///
+    /// Fails with [`SerializationError::DeserializeFailed`] if the message is invalid, e.g.
+    /// because the sender uses another version of the type. The message is gone then.
+    pub async fn receive_typed<M: Message>(&self) -> Result<Received<M>> {
+        const { assert!(M::CHANNEL != 0, "channel 0 is for messages without a type") };
+        let message = self
+            .inbox
+            .wait_for(|inbox| inbox.pop(Some(M::CHANNEL)))
+            .await;
+        match message.decode() {
+            Ok(value) => Ok(Received {
+                source: message.source,
+                id: message.id,
+                value,
+                rssi: message.rssi,
+            }),
+            Err(e) => {
+                log::warn!(
+                    "Invalid message on channel {} from {:?}",
+                    message.channel,
+                    message.source
+                );
+                Err(e)
+            }
+        }
     }
 
     /// Try to receive a message without blocking.
     pub fn try_receive(&self) -> Option<ReceivedMessage> {
-        self.inbox.with(Inbox::pop)
+        self.inbox.with(|inbox| inbox.pop(None))
     }
 
     /// Wait for the next change to a peer, such as going offline.
@@ -601,8 +692,9 @@ impl<T: Transport> MeshNode<T> {
                 part,
                 data,
             } => {
-                const KNOWN: u8 =
-                    EnvelopeContent::OPTION_HIGH_PRIORITY | EnvelopeContent::OPTION_RELIABLE;
+                const KNOWN: u8 = EnvelopeContent::OPTION_HIGH_PRIORITY
+                    | EnvelopeContent::OPTION_RELIABLE
+                    | EnvelopeContent::OPTION_CHANNEL;
                 if options & !KNOWN != 0 {
                     log::debug!("Ignoring message with unknown options {:#x}", options);
                     return Ok(None);
@@ -658,6 +750,7 @@ impl<T: Transport> MeshNode<T> {
             kind,
             payload: payload.to_vec(),
             priority: Priority::Normal,
+            channel: 0,
             rssi,
         };
 
@@ -700,12 +793,21 @@ impl<T: Transport> MeshNode<T> {
         let Some(payload) = complete else {
             return Ok(None);
         };
+        let (channel, body) = if options & EnvelopeContent::OPTION_CHANNEL == 0 {
+            (0, payload.clone())
+        } else if let Some((channel, body)) = payload.split_first() {
+            (*channel, body.to_vec())
+        } else {
+            log::debug!("Ignoring message without the channel it promises");
+            return Ok(None);
+        };
         // The fragmenter only accepts data messages
         let msg = ReceivedMessage {
             source,
             id: message_id,
             kind: MessageKind::Data,
-            payload,
+            payload: body,
+            channel,
             priority: if options & EnvelopeContent::OPTION_HIGH_PRIORITY != 0 {
                 Priority::High
             } else {
@@ -722,12 +824,12 @@ impl<T: Transport> MeshNode<T> {
         }
         // Only the last fragment can be shorter than the others
         let chunk = if total > 1 && index + 1 == total {
-            (msg.payload.len() - data.len()) / (total as usize - 1)
+            (payload.len() - data.len()) / (total as usize - 1)
         } else {
             data.len()
         };
         self.accepted
-            .with(|accepted| accepted.add(key, (total, chunk), &msg.payload, current_ms));
+            .with(|accepted| accepted.add(key, (total, chunk), &payload, current_ms));
         // Peers we don't track may not have a slot in the transport
         if tracked {
             self.confirm(source, message_id).await;

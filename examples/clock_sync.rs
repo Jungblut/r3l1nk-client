@@ -40,11 +40,29 @@ const BOB: (&[u8], &[u8]) = (
     include_bytes!("../tests/fixtures/robot2.key.der"),
 );
 
-/// All times are in microseconds, on the clock of whoever measured them.
 #[derive(Serialize, Deserialize)]
-enum Message {
-    Request { round: u32 },
-    Answer { round: u32, t1: i64, t2: i64 },
+struct Request {
+    round: u32,
+}
+
+/// The times are in microseconds, on the clock of the robot that answers.
+#[derive(Serialize, Deserialize)]
+struct Answer {
+    round: u32,
+    t1: i64,
+    t2: i64,
+}
+
+// High priority, to wait for other messages as little as possible
+
+impl Message for Request {
+    const CHANNEL: Channel = 1;
+    const PRIORITY: Priority = Priority::High;
+}
+
+impl Message for Answer {
+    const CHANNEL: Channel = 2;
+    const PRIORITY: Priority = Priority::High;
 }
 
 /// A clock that started at an arbitrary time, like the uptime of a robot.
@@ -121,12 +139,9 @@ async fn synchronize(
 
     let mut best: Option<(i64, i64)> = None;
     for round in 0..ROUNDS {
-        let request = postcard::to_allocvec(&Message::Request { round })?;
         let t0 = clock.now();
         // Not `send_reliable`: a repeated request would arrive late, so rather start over.
-        // High priority, to wait for other messages as little as possible.
-        node.send_with_priority(peer, &request, Priority::High)
-            .await?;
+        node.send_typed(peer, &Request { round }).await?;
         let answer = receive_answer(node, clock, peer, round);
         let Ok((t1, t2, t3)) = timeout(Duration::from_millis(200), answer).await else {
             continue; // Lost
@@ -151,15 +166,12 @@ async fn receive_answer(
     current: u32,
 ) -> (i64, i64, i64) {
     loop {
-        let Ok(message) = node.receive().await else {
-            continue;
+        let Ok(answer) = node.receive_typed::<Answer>().await else {
+            continue; // Invalid
         };
         let t3 = clock.now();
-        if let Ok(Message::Answer { round, t1, t2 }) = postcard::from_bytes(&message.payload)
-            && message.source == peer
-            && round == current
-        {
-            return (t1, t2, t3);
+        if answer.source == peer && answer.value.round == current {
+            return (answer.value.t1, answer.value.t2, t3);
         }
     }
 }
@@ -167,13 +179,13 @@ async fn receive_answer(
 /// Tell everyone who asks what time it is.
 async fn answer(node: &Node, clock: Clock) -> Result<(), Box<dyn Error>> {
     loop {
-        let message = node.receive().await?;
+        let Ok(request) = node.receive_typed::<Request>().await else {
+            continue; // Invalid
+        };
         let t1 = clock.now();
-        if let Ok(Message::Request { round }) = postcard::from_bytes(&message.payload) {
-            let t2 = clock.now();
-            let answer = postcard::to_allocvec(&Message::Answer { round, t1, t2 })?;
-            node.send_with_priority(message.source, &answer, Priority::High)
-                .await?;
-        }
+        let round = request.value.round;
+        let t2 = clock.now();
+        node.send_typed(request.source, &Answer { round, t1, t2 })
+            .await?;
     }
 }

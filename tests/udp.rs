@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use common::{addr, pattern, quiet, security};
+use common::{URGENT, addr, pattern, quiet, security};
 use r3l1nk_client::error::{CertificateError, Error, SecurityError, TransportError};
 use r3l1nk_client::prelude::*;
 use r3l1nk_client::transport::udp::{Discovery, Pacing, UdpTransport};
@@ -154,9 +154,7 @@ async fn secure_nodes_talk_and_notice_departure() {
         let max = pattern(a.max_message_size());
         a.send_reliable(addr(2), &max).await.unwrap();
         assert_eq!(b.receive().await.unwrap().payload, max);
-        b.broadcast_with_priority(b"stop", Priority::High)
-            .await
-            .unwrap();
+        b.broadcast_with(b"stop", URGENT).await.unwrap();
         let msg = a.receive().await.unwrap();
         assert_eq!(
             (&msg.payload[..], msg.priority),

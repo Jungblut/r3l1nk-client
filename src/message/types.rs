@@ -208,6 +208,8 @@ impl EnvelopeContent {
     pub const OPTION_HIGH_PRIORITY: u8 = 1;
     /// The sender wants an [`Ack`](Self::Ack) once the complete message is accepted.
     pub const OPTION_RELIABLE: u8 = 2;
+    /// The first byte of the complete message is its [`Channel`](super::Channel).
+    pub const OPTION_CHANNEL: u8 = 4;
 
     /// Add delivery options to a data message or a fragment of one.
     pub(crate) fn with_options(self, options: u8) -> Self {

@@ -82,6 +82,8 @@ pub enum SerializationError {
     DeserializeFailed,
     /// Buffer too small.
     BufferTooSmall,
+    /// The message is of another type.
+    WrongChannel,
 }
 
 impl fmt::Display for SerializationError {
@@ -90,6 +92,7 @@ impl fmt::Display for SerializationError {
             SerializationError::SerializeFailed => write!(f, "serialization failed"),
             SerializationError::DeserializeFailed => write!(f, "deserialization failed"),
             SerializationError::BufferTooSmall => write!(f, "buffer too small"),
+            SerializationError::WrongChannel => write!(f, "message is of another type"),
         }
     }
 }
