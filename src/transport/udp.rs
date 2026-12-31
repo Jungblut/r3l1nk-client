@@ -28,7 +28,7 @@
 
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -138,6 +138,7 @@ struct Inner {
     socket: UdpSocket,
     locations: Mutex<Vec<Location>>,
     received: Channel<CriticalSectionRawMutex, ReceivedData, RX_CAPACITY>,
+    dropped: AtomicU32,
     stop: AtomicBool,
 }
 
@@ -223,6 +224,7 @@ impl UdpTransport {
             socket,
             locations: Mutex::new(Vec::new()),
             received: Channel::new(),
+            dropped: AtomicU32::new(0),
             stop: AtomicBool::new(false),
         });
         let thread = inner.clone().listen(receiver)?;
@@ -233,6 +235,15 @@ impl UdpTransport {
             next: Mutex::new(Instant::now()),
             thread: Some(thread),
         })
+    }
+
+    /// Number of received packets dropped because they were not processed fast enough.
+    ///
+    /// If this increases, the peers send more than this computer can handle, or
+    /// [`MeshNode::run`](crate::node::MeshNode::run) doesn't get enough time. Messages with
+    /// lost packets don't arrive, unless they are sent reliably.
+    pub fn dropped_packets(&self) -> u32 {
+        self.inner.dropped.load(Ordering::Relaxed)
     }
 
     /// Change how fast packets are sent.
@@ -319,7 +330,7 @@ impl Inner {
                 && self.locate(data.source, from)
                 && self.received.try_send(data).is_err()
             {
-                log::debug!("Too many packets, dropping one");
+                self.dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     }

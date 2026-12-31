@@ -499,23 +499,50 @@ async fn packets_are_paced() {
 
 #[tokio::test]
 async fn large_messages_arrive_without_repetition() {
-    // Best effort, so every lost packet would show
+    // Best effort, so every lost packet would show. All packets together fit into the queue, so
+    // that it doesn't matter how fast this computer is.
+    const COUNT: usize = 12;
     let [a, b] = [1, 2].map(|n| node(n, discover(n, 5)));
     with_running(&a, &b, async {
         authenticated(&a, 2).await;
         let data = pattern(a.max_message_size());
         assert!(data.len() > 18_000);
         let send = async {
-            for _ in 0..50 {
+            for _ in 0..COUNT {
                 a.send(addr(2), &data).await.unwrap();
             }
         };
         let receive = async {
-            for i in 0..50 {
+            for i in 0..COUNT {
                 assert_eq!(b.receive().await.unwrap().payload, data, "message {i}");
             }
         };
         tokio::join!(send, receive);
+        assert_eq!(b.transport().dropped_packets(), 0);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn overload_is_counted_and_reliable_messages_survive_it() {
+    let (mut a, b) = pair();
+    a.set_pacing(Pacing {
+        burst: 1000,
+        packets_per_second: 1_000_000,
+    });
+    let (a, b) = (node(1, a), node(2, b));
+    with_running(&a, &b, async {
+        tokio::join!(authenticated(&a, 2), authenticated(&b, 1));
+        // Doesn't let `b` run in between, so its queue overflows
+        for _ in 0..40 {
+            for _ in 0..16 {
+                a.transport().send(addr(2), &[0; 1200]).await.unwrap();
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        a.send_reliable(addr(2), &pattern(18_000)).await.unwrap();
+        assert_eq!(b.receive().await.unwrap().payload, pattern(18_000));
+        assert!(b.transport().dropped_packets() > 0);
     })
     .await;
 }
