@@ -485,3 +485,75 @@ async fn foreign_fleet_in_range_does_not_interfere() {
     let expected = Error::Security(SecurityError::NotAuthenticated);
     assert_eq!(result, Err(expected));
 }
+
+#[tokio::test]
+async fn packets_overtaken_by_new_keys_are_still_readable_for_a_while() {
+    use r3l1nk_client::message::EnvelopeContent::Sealed;
+    // Keys are renewed at about 12 s, and the old ones forgotten 10 s later
+    for (arrival, readable) in [(13_000, true), (23_000, false)] {
+        let mut fleet = Fleet::new(2, quiet());
+        for n in 1..=2 {
+            let mut security = fleet.authority.security(addr(n), n as u32);
+            security.rekey_interval_ms = 12_000;
+            fleet.replace(n, quiet(), security);
+        }
+        fleet.run(11_000).await;
+        let keys = Arc::new(Mutex::new(BTreeSet::new()));
+        let seen = keys.clone();
+        fleet.net.set_filter(|_| Fate::Delay);
+        fleet.node(1).send(addr(2), b"slow").await.unwrap();
+        fleet.net.set_filter(move |p| {
+            if let Sealed { session, .. } = Envelope::from_bytes(&p.data).unwrap().content {
+                seen.lock().unwrap().insert(session);
+            }
+            Fate::Deliver
+        });
+        fleet.run(arrival - fleet.now).await;
+        assert_eq!(keys.lock().unwrap().len(), 2, "keys renewed once");
+        fleet.net.release_delayed();
+        pump(fleet.node(2), fleet.now).await;
+        assert_eq!(!inbox(fleet.node(2)).is_empty(), readable, "{arrival}");
+    }
+}
+
+#[tokio::test]
+async fn handshake_completes_after_all_confirmations_were_lost() {
+    use r3l1nk_client::message::EnvelopeContent::{Handshake, HandshakeAck, Sealed};
+    let fleet = Fleet::new(2, quiet());
+    let (a, b) = (fleet.node(1), fleet.node(2));
+    let mut fragments = 0;
+    fleet.net.set_filter(move |p| {
+        let content = Envelope::from_bytes(&p.data).unwrap().content;
+        let confirms = match content {
+            Handshake {
+                message: 3, total, ..
+            } => {
+                fragments = total as u32;
+                false
+            }
+            HandshakeAck {
+                message: 3,
+                received,
+                ..
+            } => received.count_ones() >= fragments,
+            Sealed { .. } => p.from == addr(2),
+            _ => false,
+        };
+        if confirms { Fate::Drop } else { Fate::Deliver }
+    });
+    // Nobody sends anything later that would confirm the keys as well
+    a.send_heartbeat(0).await.unwrap();
+    b.send_heartbeat(0).await.unwrap();
+    for now in (0..3000).step_by(50) {
+        if now == 1000 {
+            assert!(b.is_authenticated(&addr(1)).await);
+            assert!(!a.is_authenticated(&addr(2)).await);
+            fleet.net.clear_filter();
+        }
+        for node in [a, b, a, b, a, b, a, b] {
+            node.poll_security(now).await;
+            pump(node, now).await;
+        }
+    }
+    assert!(a.is_authenticated(&addr(2)).await);
+}
