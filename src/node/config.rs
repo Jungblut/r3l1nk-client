@@ -17,6 +17,9 @@ pub struct MeshNodeConfig {
     pub auto_discovery: bool,
     /// Timeout for message reassembly (in milliseconds).
     pub reassembly_timeout_ms: u64,
+    /// Drop received messages that the application hasn't read after this time (in
+    /// milliseconds), e.g. because outdated positions are worse than none.
+    pub max_message_age_ms: Option<u64>,
     /// First message ID to use.
     ///
     /// Set this to a random number (e.g. from the hardware RNG) on every boot, so
@@ -33,6 +36,7 @@ impl Default for MeshNodeConfig {
             max_missed_heartbeats: 3,
             auto_discovery: true,
             reassembly_timeout_ms: 5000,
+            max_message_age_ms: None,
             initial_message_id: 0,
         }
     }
@@ -50,6 +54,12 @@ impl MeshNodeConfig {
     /// Set heartbeat configuration.
     pub fn heartbeat(mut self, config: HeartbeatConfig) -> Self {
         self.heartbeat = config;
+        self
+    }
+
+    /// Drop received messages that the application hasn't read after this time.
+    pub fn max_message_age_ms(mut self, age: u64) -> Self {
+        self.max_message_age_ms = Some(age);
         self
     }
 

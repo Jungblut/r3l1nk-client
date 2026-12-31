@@ -21,6 +21,7 @@
 
 mod config;
 mod heartbeat;
+mod inbox;
 mod mesh_node;
 mod shared;
 

@@ -126,7 +126,7 @@ pub mod transport;
 /// ```
 pub mod prelude {
     pub use crate::error::{Error, Result};
-    pub use crate::message::{Envelope, MeshMessage, MessageKind, SystemMessage};
+    pub use crate::message::{Envelope, MeshMessage, MessageKind, Priority, SystemMessage};
     pub use crate::node::{HeartbeatConfig, MeshNode, MeshNodeConfig, ReceivedMessage};
     pub use crate::peer::{PeerEvent, PeerInfo, PeerRegistry, PeerState};
     pub use crate::security::{NodeIdentity, SecurityConfig, TrustAnchor};

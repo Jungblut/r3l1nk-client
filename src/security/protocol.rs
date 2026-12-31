@@ -243,6 +243,7 @@ impl Security {
             // Not authenticated. Accepting these would make everything else pointless.
             EnvelopeContent::Complete { .. }
             | EnvelopeContent::Fragment { .. }
+            | EnvelopeContent::Data { .. }
             | EnvelopeContent::Ack { .. } => {
                 log::debug!("Ignoring unauthenticated packet from {:?}", peer);
             }

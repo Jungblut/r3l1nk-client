@@ -6,23 +6,21 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
-use embassy_sync::channel::Channel;
 use embassy_sync::signal::Signal;
 use embassy_time::{Duration, Instant, Timer};
 use heapless::Vec as HeaplessVec;
 
 use super::config::MeshNodeConfig;
+use super::inbox::Inbox;
 use super::shared::Shared;
 use crate::error::{FragmentationError, Result, SecurityError, SerializationError};
 use crate::message::{
-    Envelope, EnvelopeContent, Fragmenter, MessageId, MessageKind, Reassembler, SystemMessage,
+    Envelope, EnvelopeContent, Fragmenter, MessageId, MessageKind, Priority, Reassembler,
+    SystemMessage,
 };
 use crate::peer::{EventQueue, PeerEvent, PeerInfo, PeerRegistry};
 use crate::security::{Output, Security, SecurityConfig};
 use crate::transport::{PeerAddress, ReceivedData, Transport, TransportCapabilities};
-
-/// Channel capacity for received messages.
-const RX_CHANNEL_CAPACITY: usize = 16;
 
 /// Pause after a transport receive error, so a broken transport can't starve other tasks.
 const RECEIVE_ERROR_BACKOFF: Duration = Duration::from_millis(50);
@@ -53,6 +51,8 @@ pub struct ReceivedMessage {
     pub kind: MessageKind,
     /// The message payload.
     pub payload: Vec<u8>,
+    /// How urgent the sender considers the message.
+    pub priority: Priority,
     /// Signal strength (if available).
     pub rssi: Option<i8>,
 }
@@ -71,12 +71,11 @@ pub struct MeshNode<T: Transport> {
     heartbeat_sequence: AtomicU32,
     /// Sequence and send time (ms) of our latest heartbeat, for RTT.
     last_heartbeat: embassy_sync::mutex::Mutex<CriticalSectionRawMutex, Option<(u32, u64)>>,
-    dropped_messages: AtomicU32,
     /// Without this, everyone in range is trusted.
     security: Option<embassy_sync::mutex::Mutex<CriticalSectionRawMutex, Security>>,
     running: AtomicBool,
     stop_signal: Signal<CriticalSectionRawMutex, ()>,
-    rx_channel: Channel<CriticalSectionRawMutex, ReceivedMessage, RX_CHANNEL_CAPACITY>,
+    inbox: Shared<Inbox>,
     events: Shared<EventQueue>,
 }
 
@@ -127,11 +126,10 @@ impl<T: Transport> MeshNode<T> {
             message_id_counter: AtomicU32::new(config.initial_message_id),
             heartbeat_sequence: AtomicU32::new(0),
             last_heartbeat: embassy_sync::mutex::Mutex::new(None),
-            dropped_messages: AtomicU32::new(0),
             security: None,
             running: AtomicBool::new(false),
             stop_signal: Signal::new(),
-            rx_channel: Channel::new(),
+            inbox: Shared::new(Inbox::new(config.max_message_age_ms)),
             events: Shared::new(EventQueue::default()),
         }
     }
@@ -157,9 +155,10 @@ impl<T: Transport> MeshNode<T> {
     }
 
     /// Number of received messages dropped because [`receive`](Self::receive) was
-    /// not called often enough.
+    /// not called often enough: displaced by newer ones, or older than
+    /// [`max_message_age_ms`](MeshNodeConfig::max_message_age_ms).
     pub fn dropped_messages(&self) -> u32 {
-        self.dropped_messages.load(Ordering::Relaxed)
+        self.inbox.with(|inbox| inbox.dropped())
     }
 
     /// Get the peer registry.
@@ -202,7 +201,16 @@ impl<T: Transport> MeshNode<T> {
     /// Large messages are automatically fragmented. With security enabled, this
     /// reaches the peers that are authenticated at this time.
     pub async fn broadcast(&self, data: &[u8]) -> Result<MessageId> {
-        self.send_data(None, data).await
+        self.send_data(None, data, Priority::Normal).await
+    }
+
+    /// Like [`broadcast`](Self::broadcast), with a priority.
+    pub async fn broadcast_with_priority(
+        &self,
+        data: &[u8],
+        priority: Priority,
+    ) -> Result<MessageId> {
+        self.send_data(None, data, priority).await
     }
 
     /// Send data to a specific peer.
@@ -211,6 +219,17 @@ impl<T: Transport> MeshNode<T> {
     /// [`SecurityError::NotAuthenticated`] until the handshake with the peer has finished.
     /// The first call starts it, if hearing from the peer hasn't already.
     pub async fn send(&self, destination: PeerAddress, data: &[u8]) -> Result<MessageId> {
+        self.send_with_priority(destination, data, Priority::Normal)
+            .await
+    }
+
+    /// Like [`send`](Self::send), with a priority.
+    pub async fn send_with_priority(
+        &self,
+        destination: PeerAddress,
+        data: &[u8],
+        priority: Priority,
+    ) -> Result<MessageId> {
         if let Some(security) = &self.security {
             let output = {
                 let mut security = security.lock().await;
@@ -222,17 +241,30 @@ impl<T: Transport> MeshNode<T> {
                 return Err(SecurityError::NotAuthenticated.into());
             }
         }
-        self.send_data(Some(destination), data).await
+        self.send_data(Some(destination), data, priority).await
     }
 
-    async fn send_data(&self, destination: Option<PeerAddress>, data: &[u8]) -> Result<MessageId> {
+    async fn send_data(
+        &self,
+        destination: Option<PeerAddress>,
+        data: &[u8],
+        priority: Priority,
+    ) -> Result<MessageId> {
+        let options = match priority {
+            Priority::Normal => 0,
+            Priority::High => EnvelopeContent::OPTION_HIGH_PRIORITY,
+        };
         let message_id = self.next_message_id();
         let envelopes =
             self.fragmenter
                 .fragment(self.local_address(), message_id, MessageKind::Data, data)?;
         for envelope in envelopes {
-            self.transmit(destination, message_id, envelope.content)
-                .await?;
+            self.transmit(
+                destination,
+                message_id,
+                envelope.content.with_options(options),
+            )
+            .await?;
         }
         Ok(message_id)
     }
@@ -316,14 +348,18 @@ impl<T: Transport> MeshNode<T> {
     /// Receive the next message.
     ///
     /// This will wait until a complete message is available.
-    /// Fragmented messages are automatically reassembled.
+    /// Fragmented messages are automatically reassembled. Messages with
+    /// [`Priority::High`] come first, the others in order of arrival.
+    ///
+    /// The latest 16 messages of normal and 8 of high priority are kept until they are read;
+    /// newer ones then displace the oldest of the same priority.
     pub async fn receive(&self) -> Result<ReceivedMessage> {
-        Ok(self.rx_channel.receive().await)
+        Ok(self.inbox.wait_for(Inbox::pop).await)
     }
 
     /// Try to receive a message without blocking.
     pub fn try_receive(&self) -> Option<ReceivedMessage> {
-        self.rx_channel.try_receive().ok()
+        self.inbox.with(Inbox::pop)
     }
 
     /// Wait for the next change to a peer, such as going offline.
@@ -463,6 +499,31 @@ impl<T: Transport> MeshNode<T> {
                     index,
                     total,
                     &data,
+                    Priority::Normal,
+                    current_ms,
+                    received.rssi,
+                )
+                .await
+            }
+            EnvelopeContent::Data {
+                options,
+                part,
+                data,
+            } => {
+                let priority = match options {
+                    EnvelopeContent::OPTION_HIGH_PRIORITY => Priority::High,
+                    _ => {
+                        log::debug!("Ignoring message with unknown options {:#x}", options);
+                        return Ok(None);
+                    }
+                };
+                self.handle_fragment(
+                    source,
+                    message_id,
+                    part >> 4,
+                    (part & 0xF) + 1,
+                    &data,
+                    priority,
                     current_ms,
                     received.rssi,
                 )
@@ -505,6 +566,7 @@ impl<T: Transport> MeshNode<T> {
             id: message_id,
             kind,
             payload: payload.to_vec(),
+            priority: Priority::Normal,
             rssi,
         };
 
@@ -520,6 +582,7 @@ impl<T: Transport> MeshNode<T> {
         index: u8,
         total: u8,
         data: &[u8],
+        priority: Priority,
         current_ms: u64,
         rssi: Option<i8>,
     ) -> Result<Option<ReceivedMessage>> {
@@ -534,6 +597,7 @@ impl<T: Transport> MeshNode<T> {
                 id: message_id,
                 kind: MessageKind::Data,
                 payload,
+                priority,
                 rssi,
             };
 
@@ -544,12 +608,9 @@ impl<T: Transport> MeshNode<T> {
         }
     }
 
-    /// Queue a message for `receive`, dropping it if the application is too slow.
+    /// Queue a message for `receive`.
     fn enqueue(&self, msg: ReceivedMessage) {
-        if self.rx_channel.try_send(msg).is_err() {
-            self.dropped_messages.fetch_add(1, Ordering::Relaxed);
-            log::warn!("Receive queue full, dropping message");
-        }
+        self.inbox.update(|inbox| inbox.push(msg));
     }
 
     async fn handle_system_message(
