@@ -36,6 +36,7 @@ use std::vec::Vec;
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
+use embassy_time::Timer;
 use socket2::{Domain, Protocol, Socket, Type};
 
 use super::{MAX_ADDRESS_LEN, PeerAddress, ReceivedData, Transport, TransportCapabilities};
@@ -48,8 +49,9 @@ const MTU: usize = 1200;
 const MAX_PEERS: usize = 32;
 /// Peers whose location is remembered, including unregistered ones.
 const MAX_LOCATIONS: usize = 64;
-/// Received packets waiting to be processed; more are lost.
-const RX_CAPACITY: usize = 64;
+/// Received packets waiting to be processed; more are lost. Enough for messages of the largest
+/// size from 16 peers at once.
+const RX_CAPACITY: usize = 256;
 /// Start of every datagram, to ignore those of other programs. Followed by the length of the
 /// sender's address, the address and the packet.
 const MAGIC: [u8; 2] = *b"R3";
@@ -87,6 +89,42 @@ impl Default for Discovery {
     }
 }
 
+/// Limits how fast packets are sent.
+///
+/// UDP itself accepts packets much faster than a wireless network can carry them, and the rest
+/// is lost.
+#[derive(Debug, Clone, Copy)]
+pub struct Pacing {
+    /// Packets that can be sent at once after a pause.
+    pub burst: u32,
+    /// Packets per second after that. A packet has up to 1200 bytes.
+    pub packets_per_second: u32,
+}
+
+impl Default for Pacing {
+    /// Two messages of the largest size at once, then 2000 packets per second, i.e. about
+    /// 20 Mbit/s.
+    fn default() -> Self {
+        Self {
+            burst: 32,
+            packets_per_second: 2000,
+        }
+    }
+}
+
+impl Pacing {
+    /// Reserve the next packet's turn. Returns how long to wait for it.
+    ///
+    /// `next` is when the packet would be due without bursts.
+    fn reserve(&self, next: &mut Instant, now: Instant) -> Duration {
+        let interval = Duration::from_secs(1) / self.packets_per_second.max(1);
+        let due = (*next).max(now);
+        *next = due + interval;
+        // The first packet of a burst is always free
+        (due - now).saturating_sub(interval * self.burst.saturating_sub(1))
+    }
+}
+
 /// Where a peer was last heard.
 struct Location {
     peer: PeerAddress,
@@ -111,6 +149,9 @@ struct Inner {
 pub struct UdpTransport {
     inner: Arc<Inner>,
     broadcast_to: Vec<SocketAddr>,
+    pacing: Pacing,
+    /// When the next packet is due, see [`Pacing::reserve`].
+    next: Mutex<Instant>,
     thread: Option<JoinHandle<()>>,
 }
 
@@ -188,8 +229,26 @@ impl UdpTransport {
         Ok(Self {
             inner,
             broadcast_to: broadcast_to.to_vec(),
+            pacing: Pacing::default(),
+            next: Mutex::new(Instant::now()),
             thread: Some(thread),
         })
+    }
+
+    /// Change how fast packets are sent.
+    pub fn set_pacing(&mut self, pacing: Pacing) {
+        self.pacing = pacing;
+    }
+
+    /// Wait until the next packet may be sent.
+    async fn pace(&self) {
+        let wait = {
+            let mut next = self.next.lock().unwrap_or_else(PoisonError::into_inner);
+            self.pacing.reserve(&mut next, Instant::now())
+        };
+        if !wait.is_zero() {
+            Timer::after_micros(wait.as_micros() as u64).await;
+        }
     }
 
     /// The socket address in use, e.g. to find out the port after binding to port 0.
@@ -347,6 +406,7 @@ impl Transport for UdpTransport {
     }
 
     async fn send(&self, destination: PeerAddress, data: &[u8]) -> Result<()> {
+        self.pace().await;
         let target = self
             .inner
             .locations()
@@ -361,6 +421,7 @@ impl Transport for UdpTransport {
         // One unreachable target must not keep the others from getting it
         let mut result = Ok(());
         for target in &self.broadcast_to {
+            self.pace().await;
             if let Err(e) = self.inner.send_to(*target, data) {
                 result = Err(e);
             }
@@ -404,5 +465,29 @@ impl Transport for UdpTransport {
             .locations()
             .iter()
             .any(|l| l.peer == address && l.registered)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pacing_allows_bursts_after_pauses() {
+        let pacing = Pacing {
+            burst: 3,
+            packets_per_second: 100,
+        };
+        let start = Instant::now();
+        let mut next = start;
+        let mut waits = |after_ms, count| -> Vec<u128> {
+            let now = start + Duration::from_millis(after_ms);
+            (0..count)
+                .map(|_| pacing.reserve(&mut next, now).as_millis())
+                .collect()
+        };
+        assert_eq!(waits(0, 5), [0, 0, 0, 10, 20]);
+        assert_eq!(waits(30, 2), [0, 10], "only one packet was saved up");
+        assert_eq!(waits(1000, 4), [0, 0, 0, 10], "never more than the burst");
     }
 }

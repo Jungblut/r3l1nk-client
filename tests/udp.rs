@@ -9,7 +9,7 @@ use std::time::Duration;
 use common::{addr, pattern, quiet, security};
 use r3l1nk_client::error::{CertificateError, Error, SecurityError, TransportError};
 use r3l1nk_client::prelude::*;
-use r3l1nk_client::transport::udp::{Discovery, UdpTransport};
+use r3l1nk_client::transport::udp::{Discovery, Pacing, UdpTransport};
 use tokio::time::{sleep, timeout};
 
 const ANY_PORT: &str = "127.0.0.1:0";
@@ -383,9 +383,13 @@ async fn works_over_ipv6() {
     .await;
 }
 
-/// Discovery on the loopback interface, so that tests don't talk to the network. Every test
-/// needs its own port, to not find the nodes of others.
-fn local_discovery(port: u16) -> Discovery {
+/// Discovery on the loopback interface, so that tests don't talk to the network.
+///
+/// Every test needs its own number, to not find the nodes of others. The port also depends on
+/// the process, because several test runs can be active at once.
+fn local_discovery(number: u16) -> Discovery {
+    assert!(number < 10);
+    let port = 10_000 + (std::process::id() % 2000) as u16 * 10 + number;
     let default = Discovery::default();
     Discovery {
         group: SocketAddrV4::new(*default.group.ip(), port),
@@ -394,13 +398,13 @@ fn local_discovery(port: u16) -> Discovery {
     }
 }
 
-fn discover(n: u8, port: u16) -> UdpTransport {
-    UdpTransport::discover(addr(n), local_discovery(port)).unwrap()
+fn discover(n: u8, number: u16) -> UdpTransport {
+    UdpTransport::discover(addr(n), local_discovery(number)).unwrap()
 }
 
 #[tokio::test]
 async fn nodes_find_each_other_without_configuration() {
-    let [a, b, c] = [1, 2, 3].map(|n| node(n, discover(n, 17_313)));
+    let [a, b, c] = [1, 2, 3].map(|n| node(n, discover(n, 0)));
     let test = async {
         let mut found = Vec::new();
         while found.len() < 2 {
@@ -426,7 +430,7 @@ async fn nodes_find_each_other_without_configuration() {
 
 #[tokio::test]
 async fn plain_nodes_get_each_broadcast_once() {
-    let [a, b] = [1, 2].map(|n| MeshNode::new_insecure(discover(n, 17_314), config()));
+    let [a, b] = [1, 2].map(|n| MeshNode::new_insecure(discover(n, 1), config()));
     with_running(&a, &b, async {
         while a.next_event().await != PeerEvent::Discovered(addr(2)) {}
         for i in 0..10 {
@@ -441,9 +445,9 @@ async fn plain_nodes_get_each_broadcast_once() {
 
 #[tokio::test]
 async fn groups_are_separate() {
-    let a = discover(1, 17_315);
-    let other_port = discover(2, 17_316);
-    let mut discovery = local_discovery(17_315);
+    let a = discover(1, 2);
+    let other_port = discover(2, 3);
+    let mut discovery = local_discovery(2);
     discovery.group.set_ip(Ipv4Addr::new(239, 255, 73, 14));
     let other_group = UdpTransport::discover(addr(3), discovery).unwrap();
     for other in [&other_port, &other_group] {
@@ -451,16 +455,16 @@ async fn groups_are_separate() {
     }
     sleep(Duration::from_millis(100)).await;
     assert!(a.try_receive().is_none());
-    discover(4, 17_315).broadcast(b"same").await.unwrap();
+    discover(4, 2).broadcast(b"same").await.unwrap();
     assert_eq!(receive(&a).await, (addr(4), b"same".to_vec()));
 }
 
 #[tokio::test]
 async fn restarted_program_is_found_again() {
-    let a = node(1, discover(1, 17_317));
+    let a = node(1, discover(1, 4));
     for round in 0..2u8 {
         // Gets another port each time
-        let b = node(2, discover(2, 17_317));
+        let b = node(2, discover(2, 4));
         with_running(&a, &b, async {
             authenticated(&b, 1).await;
             b.send_reliable(addr(1), &[round]).await.unwrap();
@@ -468,4 +472,52 @@ async fn restarted_program_is_found_again() {
         })
         .await;
     }
+}
+
+#[tokio::test]
+async fn packets_are_paced() {
+    let (mut a, b) = pair();
+    a.set_pacing(Pacing {
+        burst: 10,
+        packets_per_second: 1000,
+    });
+    let start = std::time::Instant::now();
+    for i in 0..110u8 {
+        a.broadcast(&[i]).await.unwrap();
+        if i == 9 {
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < Duration::from_millis(50),
+                "burst took {elapsed:?}"
+            );
+        }
+    }
+    let elapsed = start.elapsed();
+    assert!(elapsed >= Duration::from_millis(99), "took {elapsed:?}");
+    for i in 0..110 {
+        assert_eq!(receive(&b).await.1, [i]);
+    }
+}
+
+#[tokio::test]
+async fn large_messages_arrive_without_repetition() {
+    // Best effort, so every lost packet would show
+    let [a, b] = [1, 2].map(|n| node(n, discover(n, 5)));
+    with_running(&a, &b, async {
+        authenticated(&a, 2).await;
+        let data = pattern(a.max_message_size());
+        assert!(data.len() > 18_000);
+        let send = async {
+            for _ in 0..50 {
+                a.send(addr(2), &data).await.unwrap();
+            }
+        };
+        let receive = async {
+            for i in 0..50 {
+                assert_eq!(b.receive().await.unwrap().payload, data, "message {i}");
+            }
+        };
+        tokio::join!(send, receive);
+    })
+    .await;
 }
