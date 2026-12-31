@@ -1,14 +1,25 @@
 [build]
-# ESP32-C3. For other chips see README.md
-target = "riscv32imc-esp-espidf"
+# The original ESP32. For other chips see README.md
+target = "xtensa-esp32-espidf"
 
 [target.'cfg(target_os = "espidf")']
 linker = "ldproxy"
 runner = "espflash flash --monitor"
+# Make the cryptography use less memory
+rustflags = [
+    "--cfg", "mldsa_native_reduce_ram",
+    "--cfg", "mldsa_native_serial_fips202",
+    "--cfg", "mlkem_native_serial_fips202",
+]
 
 [unstable]
 build-std = ["std", "panic_abort"]
 
 [env]
-MCU = "esp32c3"
+MCU = "esp32"
 ESP_IDF_VERSION = "v5.5.5"
+# For the C code of the low-memory feature
+CC_xtensa_esp32_espidf = "xtensa-esp32-elf-gcc"
+CFLAGS_xtensa_esp32_espidf = "-mlongcalls"
+CC_xtensa_esp32s3_espidf = "xtensa-esp32s3-elf-gcc"
+CFLAGS_xtensa_esp32s3_espidf = "-mlongcalls"

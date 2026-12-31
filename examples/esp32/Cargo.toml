@@ -7,7 +7,7 @@ publish = false
 [workspace]
 
 [dependencies]
-r3l1nk-client = { path = "../..", features = ["esp-idf"] }
+r3l1nk-client = { path = "../..", features = ["esp-idf", "low-memory"] }
 esp-idf-svc = "0.54"
 embassy-futures = "0.1"
 embassy-time = "0.5"

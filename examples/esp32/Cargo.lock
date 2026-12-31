@@ -1224,6 +1224,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "mldsa-native"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d8a82b8144bb4e8d35e1ebf0f8615c42771aa48857fa3e6be8300e556757d21b"
+dependencies = [
+ "mldsa-native-sys",
+ "zeroize",
+]
+
+[[package]]
+name = "mldsa-native-sys"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2b307d7974ce6131528c62332177aed91ecf3feb057bb22bb21c3973cb7acfe4"
+dependencies = [
+ "cc",
+]
+
+[[package]]
+name = "mlkem-native"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "663db70fa600a5fa6fe873cf910c080756e48e948346a57088dffd3ce5a99c0d"
+dependencies = [
+ "mlkem-native-sys",
+ "zeroize",
+]
+
+[[package]]
+name = "mlkem-native-sys"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "acb5ed9887d067f370076328215d62f8709e46cc70af211a99f5315860fac8f9"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "module-lattice"
 version = "0.2.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1420,6 +1458,8 @@ dependencies = [
  "log",
  "ml-dsa",
  "ml-kem",
+ "mldsa-native",
+ "mlkem-native",
  "postcard",
  "rand_core",
  "serde",

@@ -18,8 +18,8 @@ use r3l1nk_client::transport::espnow::{self, EspNowTransport};
 /// All robots must use the same one.
 const WIFI_CHANNEL: u8 = 1;
 
-/// Post-quantum signatures need a lot of stack: 136 KB when measured on a PC.
-const STACK_SIZE: usize = 160 * 1024;
+/// Post-quantum signatures need a lot of stack: a handshake used 65 KB in an ESP32 emulator.
+const STACK_SIZE: usize = 88 * 1024;
 
 // Created by issue-certificate.sh. Anyone who can read the flash can copy the key: for
 // real robots, enable flash encryption and secure boot.

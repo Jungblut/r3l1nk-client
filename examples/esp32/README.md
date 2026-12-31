@@ -3,17 +3,18 @@
 Robots find and authenticate each other over ESP-NOW, and say hello every two seconds.
 You need at least two boards.
 
-> **Not tested on hardware yet.** The handshake needs about 136 KB of stack (measured on a
-> PC), in one piece, plus up to about 100 KB of heap while it runs. That is tight next to
-> Wi-Fi: expect to need a chip with 512 KB of SRAM or PSRAM. The original ESP32 is
-> unlikely to work. The limit is the `ml-dsa` crate, not post-quantum cryptography as such.
+> **Not tested on hardware yet.** Two nodes completed a handshake in Espressif's ESP32
+> emulator, using 65 KB of stack, but without Wi-Fi, which needs memory too.
 
 ## Setup
 
-The project is configured for the ESP32-C3, which is the variant that has been compiled. On Linux or macOS:
+The project is configured for the original ESP32, e.g. an ESP32 NodeMCU or DevKitC. On Linux
+or macOS:
 
 ```sh
-cargo install ldproxy espflash
+cargo install espup ldproxy espflash
+espup install
+. ~/export-esp.sh        # in every new terminal
 ```
 
 You also need OpenSSL 3.5 or newer, Python 3 and git. The first build downloads ESP-IDF
@@ -46,10 +47,17 @@ Change `target` and `MCU` in `.cargo/config.toml`:
 
 | Chip     | `target`                  | `MCU`     |
 |----------|---------------------------|-----------|
+| ESP32    | `xtensa-esp32-espidf`     | `esp32`   |
+| ESP32-S3 | `xtensa-esp32s3-espidf`   | `esp32s3` |
 | ESP32-C3 | `riscv32imc-esp-espidf`   | `esp32c3` |
 | ESP32-C6 | `riscv32imac-esp-espidf`  | `esp32c6` |
-| ESP32-S3 | `xtensa-esp32s3-espidf`   | `esp32s3` |
-| ESP32    | `xtensa-esp32-espidf`     | `esp32`   |
 
-The last two need Espressif's Rust: run `cargo install espup && espup install`, and set
-`channel = "esp"` in `rust-toolchain.toml`.
+The last two are RISC-V chips. For them, install the C compiler with
+`espup install --esp-riscv-gcc`, and use this `rust-toolchain.toml`:
+
+```toml
+[toolchain]
+# Some later versions (e.g. 2026-12-30) can't build std for ESP-IDF
+channel = "nightly-2026-10-01"
+components = ["rust-src", "rustfmt"] # esp-idf-sys needs rustfmt
+```
