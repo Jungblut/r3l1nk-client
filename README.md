@@ -2,7 +2,61 @@
 R3L1nk is a peer-to-peer communication library for robots in direct range of each other.
 Messages are not relayed between peers.
 
-`cargo test` runs everything, including the integration tests in `tests/`.
+## Quick start
+
+Two programs that find each other and say hello, on one computer or in the same network:
+
+```sh
+cargo new hello-robot && cd hello-robot
+cargo add r3l1nk-client --git https://github.com/Jungblut/r3l1nk-client --features udp,std
+cargo add tokio --features macros,rt,time
+```
+
+Paste this into `src/main.rs`:
+
+```rust,no_run
+use std::time::Duration;
+
+use r3l1nk_client::prelude::*;
+use r3l1nk_client::transport::udp::{Discovery, UdpTransport};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    let name = std::env::args().nth(1).expect("usage: cargo run -- <name>");
+    // Every robot needs its own address of up to 16 bytes, so here the name will do
+    let address = PeerAddress::new(name.as_bytes()).expect("name is too long");
+    let transport = UdpTransport::discover(address, Discovery::default())?;
+    // Trusts everyone in the network! See "Security" below before you use this on a robot.
+    let node = MeshNode::new_insecure(transport, MeshNodeConfig::default());
+
+    let say_hello = async {
+        loop {
+            if let Err(e) = node.broadcast(format!("Hello from {name}!").as_bytes()).await {
+                eprintln!("Failed to send: {e}");
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    let listen = async {
+        while let Ok(message) = node.receive().await {
+            println!("{}", String::from_utf8_lossy(&message.payload));
+        }
+    };
+    // `run` does the work in the background: it finds peers and receives messages
+    tokio::join!(node.run(), say_hello, listen);
+    Ok(())
+}
+```
+
+Then start it in two terminals, and each prints the greetings of the other:
+
+```sh
+cargo run -- alice
+cargo run -- bob
+```
+
+To authenticate and encrypt, give each robot a certificate and use `MeshNode::new` instead, as in
+[`examples/ping_pong.rs`](examples/ping_pong.rs).
 
 ## Examples
 
@@ -25,6 +79,8 @@ Messages are not relayed between peers.
 
 - ESP-NOW between ESP32 chips: feature `esp-idf`.
 - UDP between computers in a local network: feature `udp`, on a desktop together with `std`.
+  `UdpTransport::discover` finds peers by itself. Where multicast is blocked, use
+  `UdpTransport::bind` with their addresses.
 - Others: implement the `Transport` trait.
 
 ## Security
@@ -43,3 +99,7 @@ certificate for each robot.
 `tests/fixtures/generate.sh` shows how to issue certificates with OpenSSL 3.5 or newer. Each
 certificate names the robot's radio address, e.g. `subjectAltName=URI:r3l1nk:a1b2c3d4e5f6`.
 The keys in `tests/fixtures` are public: never use them on a robot.
+
+## Development
+
+`cargo test` runs everything, including the integration tests in `tests/` and the quick start above.

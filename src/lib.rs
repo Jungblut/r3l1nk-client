@@ -124,6 +124,11 @@ pub mod peer;
 pub mod security;
 pub mod transport;
 
+/// Makes sure that the code in the README compiles.
+#[cfg(all(doctest, feature = "udp"))]
+#[doc = include_str!("../README.md")]
+struct Readme;
+
 /// Prelude module for convenient imports.
 ///
 /// ```

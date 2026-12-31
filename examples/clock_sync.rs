@@ -62,7 +62,7 @@ impl Clock {
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn Error>> {
-    // On separate computers, broadcast to the local network instead; see `UdpTransport`
+    // Between computers, `UdpTransport::discover` finds the peers by itself
     let (mut alice, mut bob) = (transport(ALICE)?, transport(BOB)?);
     alice.set_broadcast_to(&[bob.socket_addr()?]);
     bob.set_broadcast_to(&[alice.socket_addr()?]);
