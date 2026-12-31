@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use common::{addr, pattern, quiet, security};
-use r3l1nk_client::error::{Error, TransportError};
+use r3l1nk_client::error::{CertificateError, Error, SecurityError, TransportError};
 use r3l1nk_client::prelude::*;
 use r3l1nk_client::transport::udp::UdpTransport;
 use tokio::time::{sleep, timeout};
@@ -239,6 +239,146 @@ async fn reliable_messages_survive_a_lossy_network() {
         tokio::join!(send, receive);
         sleep(Duration::from_millis(100)).await;
         assert!(b.try_receive().is_none(), "duplicate");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn broadcast_reaches_several_peers() {
+    let mut transports = [1, 2, 3].map(bind);
+    let sockets = transports.each_ref().map(|t| t.socket_addr().unwrap());
+    for (i, transport) in transports.iter_mut().enumerate() {
+        let others: Vec<_> = (0..3).filter(|j| *j != i).map(|j| sockets[j]).collect();
+        transport.set_broadcast_to(&others);
+    }
+    let [a, b, c] = transports;
+    let (a, b, c) = (node(1, a), node(2, b), node(3, c));
+    let test = async {
+        for _ in 0..2 {
+            let event = a.next_event();
+            let PeerEvent::Authenticated(_) = event.await else {
+                panic!("other event")
+            };
+            // Followed by its discovery
+            while !matches!(a.next_event().await, PeerEvent::Discovered(_)) {}
+        }
+        a.broadcast(b"hi all").await.unwrap();
+        for node in [&b, &c] {
+            let msg = node.receive().await.unwrap();
+            assert_eq!((msg.source, &msg.payload[..]), (addr(1), &b"hi all"[..]));
+        }
+    };
+    with_running(&a, &b, async {
+        tokio::select! {
+            _ = test => {}
+            _ = c.run() => unreachable!(),
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn revoked_peer_is_kept_out() {
+    let (a, b) = pair();
+    let mut strict = security(1);
+    strict.revoked_serials = vec![common::serial(2)];
+    let a = MeshNode::new(a, config(), strict).unwrap();
+    let b = node(2, b);
+    with_running(&a, &b, async {
+        let event = a.next_event().await;
+        let expected = SecurityError::Certificate(CertificateError::Revoked);
+        assert!(
+            matches!(&event, PeerEvent::AuthenticationFailed { reason, .. } if *reason == expected),
+            "{event:?}"
+        );
+        assert!(a.send(addr(2), b"x").await.is_err());
+        assert!(b.send(addr(1), b"x").await.is_err());
+        sleep(Duration::from_millis(200)).await;
+        assert!(a.try_receive().is_none() && a.all_peers().await.is_empty());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn restarted_program_reconnects() {
+    let (a, b) = pair();
+    let (socket_a, socket_b) = (a.socket_addr().unwrap(), b.socket_addr().unwrap());
+    let a = node(1, a);
+    let first = node(2, b);
+    with_running(&a, &first, async {
+        tokio::join!(authenticated(&a, 2), authenticated(&first, 1));
+        // A young session can't be replaced yet
+        sleep(Duration::from_millis(1100)).await;
+    })
+    .await;
+    drop(first);
+    let second = node(
+        2,
+        UdpTransport::bind(addr(2), socket_b, &[socket_a]).unwrap(),
+    );
+    with_running(&a, &second, async {
+        authenticated(&second, 1).await;
+        second.send_reliable(addr(1), b"back").await.unwrap();
+        assert_eq!(a.receive().await.unwrap().payload, b"back");
+        a.send_reliable(addr(2), b"welcome").await.unwrap();
+        assert_eq!(second.receive().await.unwrap().payload, b"welcome");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn transfers_survive_a_hostile_network() {
+    let (a, b) = pair();
+    let targets = [a.socket_addr().unwrap(), b.socket_addr().unwrap()];
+    let (a, b) = (node(1, a), node(2, b));
+    let attacker = UdpSocket::bind(ANY_PORT).unwrap();
+    let attack = async {
+        let mut rng = 3u32;
+        loop {
+            for target in targets {
+                rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                // Claims to be one of the two, or somebody else
+                let sender = 1 + (rng >> 16) as u8 % 3;
+                let mut datagram = [&b"R3\x06"[..], &[sender; 6]].concat();
+                let envelope = Envelope::complete(addr(sender), 1, MessageKind::Data, b"forged");
+                datagram.extend_from_slice(&envelope.unwrap().to_bytes().unwrap());
+                let at = (rng >> 8) as usize % datagram.len();
+                datagram[at] ^= (rng >> 24) as u8 & 1;
+                attacker.send_to(&datagram, target).unwrap();
+            }
+            sleep(Duration::from_millis(1)).await;
+        }
+    };
+    with_running(&a, &b, async {
+        tokio::join!(authenticated(&a, 2), authenticated(&b, 1));
+        let transfer = async {
+            for i in 0..100usize {
+                a.send_reliable(addr(2), &pattern(i * 20)).await.unwrap();
+                assert_eq!(b.receive().await.unwrap().payload, pattern(i * 20));
+            }
+        };
+        tokio::select! {
+            _ = transfer => {}
+            _ = attack => {}
+        }
+        assert!(a.try_receive().is_none() && b.try_receive().is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn works_over_ipv6() {
+    let Ok(mut a) = UdpTransport::bind(addr(1), "[::1]:0", &[]) else {
+        eprintln!("skipped: no IPv6 on this computer");
+        return;
+    };
+    let b = UdpTransport::bind(addr(2), "[::1]:0", &[a.socket_addr().unwrap()]).unwrap();
+    a.set_broadcast_to(&[b.socket_addr().unwrap()]);
+    let (a, b) = (node(1, a), node(2, b));
+    with_running(&a, &b, async {
+        authenticated(&a, 2).await;
+        a.send_reliable(addr(2), &pattern(2000)).await.unwrap();
+        assert_eq!(b.receive().await.unwrap().payload, pattern(2000));
     })
     .await;
 }

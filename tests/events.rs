@@ -105,3 +105,46 @@ async fn waiting_tasks_are_woken() {
         _ = tokio::time::sleep(Duration::from_secs(5)) => panic!("not woken"),
     }
 }
+
+#[tokio::test]
+async fn revocation_ends_the_session() {
+    let net = MockNetwork::new();
+    let (a, b) = (secure(&net, 1), secure(&net, 2));
+    advance(&[&a, &b], 0, 1000).await;
+    events(&a);
+    a.set_revoked_serials(vec![serial(2)]).await;
+    assert_eq!(events(&a), [PeerEvent::SessionEnded(addr(2))]);
+}
+
+#[tokio::test]
+async fn rebooted_peer_does_not_interrupt_the_session() {
+    let net = MockNetwork::new();
+    let (a, b) = (secure(&net, 1), secure(&net, 2));
+    advance(&[&a, &b], 0, 2000).await;
+    events(&a);
+    drop(b);
+    let b = secure(&net, 2);
+    advance(&[&a, &b], 2000, 5000).await;
+    assert_eq!(events(&a), []);
+    let expected = [
+        PeerEvent::Authenticated(addr(1)),
+        PeerEvent::Discovered(addr(1)),
+    ];
+    assert_eq!(events(&b), expected);
+}
+
+#[tokio::test]
+async fn unread_events_are_limited_and_counted() {
+    let net = MockNetwork::new();
+    let a = join(&net, 100, quiet());
+    for n in 1..=20 {
+        join(&net, n, quiet()).send_heartbeat(0).await.unwrap();
+    }
+    pump(&a, 0).await;
+    a.send_heartbeat(5000).await.unwrap();
+    assert_eq!(a.missed_events(), 8);
+    let events = events(&a);
+    assert_eq!(events.len(), 32);
+    assert_eq!(events[0], PeerEvent::Discovered(addr(9)));
+    assert_eq!(events[31], PeerEvent::Offline(addr(20)));
+}
