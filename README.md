@@ -6,6 +6,8 @@ Messages are not relayed between peers.
 
 ## Examples
 
+- `cargo run --example ping_pong`: two robots authenticate and exchange messages, on a desktop
+  without any hardware.
 - [`examples/esp32`](examples/esp32): robots that find each other over ESP-NOW.
 
 ## Security
