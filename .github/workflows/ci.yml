@@ -29,6 +29,31 @@ jobs:
           targets: riscv32imac-unknown-none-elf
       - run: cargo check --locked --target riscv32imac-unknown-none-elf
 
+  esp32:
+    name: Build ESP32 example
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: examples/esp32
+    steps:
+      - uses: actions/checkout@v7
+      - uses: esp-rs/xtensa-toolchain@v1.7.0
+        with:
+          buildtargets: esp32
+          ldproxy: true
+      # ESP-IDF and its tools, several GB
+      - uses: actions/cache@v6
+        with:
+          path: examples/esp32/.embuild
+          key: embuild-${{ hashFiles('examples/esp32/.cargo/config.toml', 'examples/esp32/Cargo.lock') }}
+      # The build embeds a certificate. This one is public, so the result is only good for testing.
+      - run: |
+          mkdir -p certs/robot
+          cp ../../tests/fixtures/ca.crt.der certs/
+          cp ../../tests/fixtures/robot1.crt.der certs/robot/robot.crt.der
+          cp ../../tests/fixtures/robot1.key.der certs/robot/robot.key.der
+      - run: cargo build --release --locked
+
   test:
     name: Test
     runs-on: ubuntu-latest
