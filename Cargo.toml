@@ -11,6 +11,9 @@ repository = "https://github.com/Jungblut/r3l1nk-client"
 keywords = ["p2p", "networking", "robotics", "communication"]
 categories = ["network-programming", "embedded"]
 
+[package.metadata.docs.rs]
+features = ["mock", "std", "udp"]
+
 [features]
 default = []
 # ESP-NOW transport for ESP32 chips. Includes the critical-section and
