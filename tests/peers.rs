@@ -163,3 +163,25 @@ async fn full_registry_still_delivers_and_later_makes_room() {
     assert_eq!(evicted.count(), 1);
     rx.send(addr(21), b"reply").await.unwrap();
 }
+
+#[tokio::test]
+async fn signal_strength_follows_the_latest_packet() {
+    let net = MockNetwork::new();
+    let a = join(&net, 1, quiet());
+    let rssi = async || a.registry().get(&addr(2)).await.unwrap().rssi;
+    let mut bytes = Vec::new();
+    for (i, strength) in [Some(-40), Some(-80), None].into_iter().enumerate() {
+        let envelope = Envelope::complete(addr(2), i as u32, MessageKind::Data, b"x");
+        bytes = envelope.to_bytes().unwrap();
+        let mut data = packet(addr(2), &bytes);
+        data.rssi = strength;
+        let msg = a.process_received(data, 0).await.unwrap().unwrap();
+        assert_eq!(msg.rssi, strength);
+        assert_eq!(rssi().await, strength.or(Some(-80)), "keeps the last known");
+    }
+    // Packets that are not from the peer say nothing about it
+    let mut forged = packet(addr(3), &bytes);
+    forged.rssi = Some(-1);
+    a.process_received(forged, 0).await.unwrap();
+    assert_eq!(rssi().await, Some(-80));
+}

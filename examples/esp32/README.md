@@ -38,7 +38,7 @@ Once two boards are running, their logs show:
 ```text
 Authenticated PeerAddress { ... }
 Said hello #3 to 1 robots
-[a0, b1, c2, d3, e4, f5] says: hello #3
+[a0, b1, c2, d3, e4, f5] says: hello #3 (-42 dBm)
 ```
 
 ## Other chips

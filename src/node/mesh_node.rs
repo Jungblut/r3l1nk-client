@@ -61,7 +61,8 @@ pub struct ReceivedMessage {
     pub payload: Vec<u8>,
     /// How urgent the sender considers the message.
     pub priority: Priority,
-    /// Signal strength (if available).
+    /// Signal strength of the last packet of the message in dBm, if the transport can measure
+    /// it. See [`PeerInfo::rssi`].
     pub rssi: Option<i8>,
 }
 

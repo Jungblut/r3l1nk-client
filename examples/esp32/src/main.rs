@@ -77,7 +77,11 @@ async fn say_hello(node: &MeshNode<EspNowTransport>) {
 async fn listen(node: &MeshNode<EspNowTransport>) {
     while let Ok(message) = node.receive().await {
         let text = String::from_utf8_lossy(&message.payload);
-        log::info!("{:02x?} says: {text}", message.source.as_bytes());
+        let rssi = message.rssi.unwrap_or_default();
+        log::info!(
+            "{:02x?} says: {text} ({rssi} dBm)",
+            message.source.as_bytes()
+        );
     }
 }
 

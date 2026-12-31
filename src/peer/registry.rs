@@ -40,7 +40,10 @@ pub struct PeerInfo {
     pub last_heartbeat_seq: u32,
     /// Round-trip time in milliseconds (if known).
     pub rtt_ms: Option<u16>,
-    /// Signal strength (RSSI) if available.
+    /// Signal strength of the latest packet in dBm, if the transport can measure it.
+    ///
+    /// -30 is very strong, and below about -85 packets get lost. It varies a lot, even if nobody
+    /// moves, so use the average of several values, and don't expect it to tell the distance.
     pub rssi: Option<i8>,
     /// Number of consecutive missed heartbeats.
     pub missed_heartbeats: u8,

@@ -59,20 +59,10 @@ impl EspNowTransport {
 
         let esp_now = EspNow::take().map_err(error)?;
         RECEIVED.clear();
-        esp_now
-            .register_recv_cb(|info, data| {
-                // Longer packets can't be ours
-                if let Some(source) = PeerAddress::new(info.src_addr)
-                    && data.len() <= MTU
-                {
-                    let _ = RECEIVED.try_send(ReceivedData {
-                        source,
-                        payload: data.to_vec(),
-                        rssi: None,
-                    });
-                }
-            })
-            .map_err(error)?;
+        // Not `EspNow::register_recv_cb`, which doesn't tell the signal strength.
+        // SAFETY: ESP-NOW is initialized, and the callback only uses statics. Dropping
+        // `esp_now` unregisters it.
+        sys::esp!(unsafe { sys::esp_now_register_recv_cb(Some(on_receive)) }).map_err(error)?;
         esp_now
             .register_send_cb(|_, status| SENT.signal(matches!(status, SendStatus::SUCCESS)))
             .map_err(error)?;
@@ -94,6 +84,36 @@ impl EspNowTransport {
             Ok(true) => Ok(()),
             _ => Err(TransportError::SendFailed.into()),
         }
+    }
+}
+
+/// Called by the Wi-Fi task for every received packet.
+unsafe extern "C" fn on_receive(
+    info: *const sys::esp_now_recv_info_t,
+    data: *const u8,
+    len: core::ffi::c_int,
+) {
+    // SAFETY: ESP-IDF passes valid pointers, which we don't keep. Addresses have 6 bytes.
+    let (source, rssi, data) = unsafe {
+        let Some(info) = info.as_ref() else { return };
+        if info.src_addr.is_null() || data.is_null() {
+            return;
+        }
+        (
+            core::slice::from_raw_parts(info.src_addr.cast_const(), 6),
+            info.rx_ctrl.as_ref().map(|control| control.rssi() as i8),
+            core::slice::from_raw_parts(data, usize::try_from(len).unwrap_or(0)),
+        )
+    };
+    // Longer packets can't be ours
+    if let Some(source) = PeerAddress::new(source)
+        && data.len() <= MTU
+    {
+        let _ = RECEIVED.try_send(ReceivedData {
+            source,
+            payload: data.to_vec(),
+            rssi,
+        });
     }
 }
 
