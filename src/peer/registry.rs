@@ -92,6 +92,8 @@ impl PeerInfo {
 pub struct Upserted {
     /// The peer was not known before.
     pub is_new: bool,
+    /// The peer was known, but offline.
+    pub was_offline: bool,
     /// An offline peer that was evicted to make room.
     pub evicted: Option<PeerAddress>,
 }
@@ -142,9 +144,11 @@ impl PeerRegistry {
         let mut evicted = None;
 
         if let Some(peer) = peers.iter_mut().find(|p| p.address == address) {
+            let was_offline = peer.state == PeerState::Offline;
             peer.mark_active(timestamp, rssi);
             Ok(Upserted {
                 is_new: false,
+                was_offline,
                 evicted,
             })
         } else {
@@ -162,6 +166,7 @@ impl PeerRegistry {
             peers.push(info).map_err(|_| PeerError::RegistryFull)?;
             Ok(Upserted {
                 is_new: true,
+                was_offline: false,
                 evicted,
             })
         }
@@ -232,9 +237,15 @@ impl PeerRegistry {
     ///
     /// A heartbeat counts as missed for every full `interval_ms` since the peer was
     /// last heard from, so all nodes should use the same heartbeat interval.
-    /// This should be called periodically to detect offline peers.
-    pub async fn tick_heartbeats(&self, current_ms: u64, interval_ms: u64) {
+    /// This should be called periodically to detect offline peers. Returns those that are
+    /// offline since this call.
+    pub async fn tick_heartbeats(
+        &self,
+        current_ms: u64,
+        interval_ms: u64,
+    ) -> HeaplessVec<PeerAddress, MAX_PEERS> {
         let mut peers = self.peers.lock().await;
+        let mut offline = HeaplessVec::new();
         for peer in peers.iter_mut() {
             if peer.state == PeerState::Active || peer.state == PeerState::Degraded {
                 let missed = current_ms.saturating_sub(peer.last_seen) / interval_ms.max(1);
@@ -242,8 +253,12 @@ impl PeerRegistry {
                     missed.min(u8::MAX as u64) as u8,
                     self.max_missed_heartbeats,
                 );
+                if peer.state == PeerState::Offline {
+                    let _ = offline.push(peer.address); // As large as the registry
+                }
             }
         }
+        offline
     }
 
     /// Record a heartbeat received from a peer.

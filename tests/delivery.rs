@@ -232,7 +232,7 @@ async fn message_ids_wrap_around() {
 }
 
 #[tokio::test]
-async fn full_receive_queue_counts_dropped_messages() {
+async fn full_receive_queue_keeps_the_latest_messages() {
     let net = MockNetwork::new();
     let (a, b) = (join(&net, 1, quiet()), join(&net, 2, quiet()));
     for i in 0..20 {
@@ -240,7 +240,7 @@ async fn full_receive_queue_counts_dropped_messages() {
     }
     pump(&b, 0).await;
     assert_eq!(b.dropped_messages(), 4);
-    assert_eq!(inbox(&b), (0..16).map(|i| vec![i]).collect::<Vec<_>>());
+    assert_eq!(inbox(&b), (4..20).map(|i| vec![i]).collect::<Vec<_>>());
 }
 
 #[tokio::test]
@@ -274,4 +274,59 @@ async fn lossy_reordering_network_never_corrupts() {
         }
     }
     assert!((250..500).contains(&received), "received {received}");
+}
+
+#[tokio::test]
+async fn urgent_messages_come_first_and_are_not_displaced() {
+    let net = MockNetwork::new();
+    let (a, b) = (join(&net, 1, quiet()), join(&net, 2, quiet()));
+    a.send(addr(2), b"before").await.unwrap();
+    let id = a
+        .send_with_priority(addr(2), &pattern(1000), Priority::High)
+        .await
+        .unwrap();
+    a.broadcast_with_priority(b"stop", Priority::High)
+        .await
+        .unwrap();
+    for i in 0..40 {
+        a.send(addr(2), &[i]).await.unwrap();
+    }
+    pump(&b, 0).await;
+    assert_eq!(b.dropped_messages(), 25);
+    let first = b.try_receive().unwrap();
+    assert_eq!((first.id, first.priority), (id, Priority::High));
+    assert_eq!(first.payload, pattern(1000));
+    assert_eq!(b.try_receive().unwrap().payload, b"stop");
+    let normal = b.try_receive().unwrap();
+    assert_eq!(
+        (normal.payload, normal.priority),
+        (vec![24], Priority::Normal)
+    );
+}
+
+#[tokio::test]
+async fn urgent_messages_of_every_size_arrive_intact() {
+    let net = MockNetwork::new();
+    let (a, b) = (join(&net, 1, quiet()), join(&net, 2, quiet()));
+    for len in [0, 1, 220, 221, 440, 441, a.max_message_size()] {
+        a.send_with_priority(addr(2), &pattern(len), Priority::High)
+            .await
+            .unwrap();
+        pump(&b, 0).await;
+        assert_eq!(inbox(&b), [pattern(len)], "length {len}");
+    }
+}
+
+#[tokio::test]
+async fn outdated_messages_are_not_received() {
+    let net = MockNetwork::new();
+    let a = join(&net, 1, quiet());
+    let b = join(&net, 2, quiet().max_message_age_ms(200));
+    a.send(addr(2), b"old").await.unwrap();
+    pump(&b, 0).await;
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    a.send(addr(2), b"new").await.unwrap();
+    pump(&b, 0).await;
+    assert_eq!(inbox(&b), [b"new"]);
+    assert_eq!(b.dropped_messages(), 1);
 }

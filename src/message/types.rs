@@ -28,6 +28,17 @@ pub enum MessageKind {
     Fragment = 3,
 }
 
+/// How urgent a message is for its receiver.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Priority {
+    /// Received in order of arrival.
+    #[default]
+    Normal,
+    /// Received before all messages of normal priority, and never displaced by them. For
+    /// rare messages like an emergency stop.
+    High,
+}
+
 /// System-level messages for mesh network management.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[allow(clippy::large_enum_variant)]
@@ -142,7 +153,7 @@ pub enum EnvelopeContent {
         /// Fragment payload.
         data: HeaplessVec<u8, MAX_FRAGMENT_DATA>,
     },
-    /// Acknowledgment.
+    /// Acknowledgment of a reliable message. ID 0 only confirms a handshake.
     Ack {
         /// Message ID being acknowledged.
         acked_id: MessageId,
@@ -174,7 +185,7 @@ pub enum EnvelopeContent {
         /// Bitmap of received fragments.
         received: u64,
     },
-    /// Encrypted message ID and content of any of the first three kinds.
+    /// Encrypted message ID and content of any kind except the handshake ones.
     Sealed {
         /// Which keys were used.
         session: u32,
@@ -183,6 +194,45 @@ pub enum EnvelopeContent {
         /// Ciphertext and authentication tag.
         data: HeaplessVec<u8, MAX_FRAGMENT_DATA>,
     },
+    /// A data message with delivery options, or a fragment of one. Nodes built before this
+    /// existed ignore it.
+    Data {
+        /// Combination of the `OPTION_` constants. Packets with unknown options are ignored.
+        options: u8,
+        /// Index of this fragment in the upper 4 bits, total number of fragments minus one in
+        /// the lower 4. This keeps the packet as small as [`Fragment`](Self::Fragment).
+        part: u8,
+        /// Fragment payload.
+        data: HeaplessVec<u8, MAX_FRAGMENT_DATA>,
+    },
+}
+
+impl EnvelopeContent {
+    /// The message has [`Priority::High`].
+    pub const OPTION_HIGH_PRIORITY: u8 = 1;
+    /// The sender wants an [`Ack`](Self::Ack) once the complete message is accepted.
+    pub const OPTION_RELIABLE: u8 = 2;
+
+    /// Add delivery options to a data message or a fragment of one.
+    pub(crate) fn with_options(self, options: u8) -> Self {
+        match self {
+            Self::Complete {
+                kind: MessageKind::Data,
+                payload,
+            } if options != 0 => Self::Data {
+                options,
+                part: 0,
+                data: payload,
+            },
+            // The fragmenter creates between 2 and 16 fragments
+            Self::Fragment { index, total, data } if options != 0 => Self::Data {
+                options,
+                part: index << 4 | (total - 1),
+                data,
+            },
+            other => other,
+        }
+    }
 }
 
 impl Envelope {

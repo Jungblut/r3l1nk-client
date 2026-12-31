@@ -19,6 +19,8 @@ esp-idf = ["dep:esp-idf-svc", "embassy-time/generic-queue-64"]
 # Host support: provides the critical-section and embassy-time implementations
 # that an embedded HAL would otherwise supply. Do not enable on a microcontroller.
 std = ["critical-section/std", "embassy-time/std", "embassy-time/generic-queue-64"]
+# UDP transport for computers. Needs the standard library, but not the `std` feature.
+udp = []
 # Authentication with much less stack, for small microcontrollers. Needs a C compiler. See the
 # documentation of the `security` module.
 low-memory = ["dep:mldsa-native", "dep:mlkem-native"]
@@ -63,7 +65,7 @@ log = "0.4"
 getrandom = "0.4"
 tokio = { version = "1", features = ["full", "test-util"] }
 # Enables the host features for every test target, so plain `cargo test` runs everything
-r3l1nk-client = { path = ".", features = ["mock", "std"] }
+r3l1nk-client = { path = ".", features = ["mock", "std", "udp"] }
 
 # Cryptography is very slow without optimization
 [profile.dev.package."*"]

@@ -8,7 +8,24 @@ Messages are not relayed between peers.
 
 - `cargo run --example ping_pong`: two robots authenticate and exchange messages, on a desktop
   without any hardware.
+- `cargo run --example clock_sync`: two robots measure how far their clocks are apart, over UDP.
 - [`examples/esp32`](examples/esp32): robots that find each other over ESP-NOW.
+
+## Messages
+
+- `send` and `broadcast` are best effort. `send_reliable` repeats a message until the peer confirms
+  that it has it, and delivers it once.
+- `send_with_priority` and its siblings let urgent messages, like an emergency stop, overtake
+  others that the receiver has not read yet.
+- If the application reads too slowly, the oldest unconfirmed messages are dropped. Set
+  `max_message_age_ms` to also drop outdated ones.
+- `next_event` tells when a peer appears, goes offline, is authenticated or is rejected.
+
+## Transports
+
+- ESP-NOW between ESP32 chips: feature `esp-idf`.
+- UDP between computers in a local network: feature `udp`, on a desktop together with `std`.
+- Others: implement the `Transport` trait.
 
 ## Security
 

@@ -36,6 +36,43 @@ fn packet_format_is_stable() {
     expected.extend([5, 1, 3, 4, 1, b'z']);
     let fragment = Envelope::fragment(addr(2), 5, 3, 4, b"z").unwrap();
     assert_eq!(fragment.to_bytes().unwrap().as_slice(), expected);
+
+    let mut expected = expected[..18].to_vec();
+    expected.extend([5, 7, 1, 0x34, 1, b'z']);
+    assert_eq!(
+        urgent(5, 0x34, b"z").to_bytes().unwrap().as_slice(),
+        expected
+    );
+}
+
+/// A fragment of a message with high priority.
+fn urgent(id: u32, part: u8, data: &[u8]) -> Envelope {
+    let mut envelope = Envelope::ack(addr(2), id, 0);
+    envelope.content = EnvelopeContent::Data {
+        options: EnvelopeContent::OPTION_HIGH_PRIORITY,
+        part,
+        data: heapless::Vec::from_slice(data).unwrap(),
+    };
+    envelope
+}
+
+fn reliable(id: u32, data: &[u8]) -> Envelope {
+    let mut envelope = urgent(id, 0, data);
+    if let EnvelopeContent::Data { options, .. } = &mut envelope.content {
+        *options = EnvelopeContent::OPTION_RELIABLE;
+    }
+    envelope
+}
+
+#[tokio::test]
+async fn unknown_options_are_ignored() {
+    let node = node();
+    let mut envelope = urgent(1, 0, b"x");
+    assert!(accepts(&node, &envelope.to_bytes().unwrap()).await);
+    if let EnvelopeContent::Data { options, .. } = &mut envelope.content {
+        *options |= 0x80;
+    }
+    assert!(!accepts(&node, &envelope.to_bytes().unwrap()).await);
 }
 
 #[test]
@@ -44,6 +81,8 @@ fn largest_envelopes_fit_an_esp_now_packet() {
     assert_eq!(fragment.to_bytes().unwrap().len(), 248);
     let complete = Envelope::complete(addr(2), u32::MAX, MessageKind::Data, &[0; 220]).unwrap();
     assert!(complete.to_bytes().unwrap().len() <= 250);
+    let urgent = urgent(u32::MAX, 0xFF, &[0; 220]);
+    assert_eq!(urgent.to_bytes().unwrap().len(), 248);
 }
 
 #[test]
@@ -126,6 +165,8 @@ async fn random_and_mutated_packets_never_panic() {
             .to_bytes()
             .unwrap(),
         Envelope::ack(addr(2), 1, 2).to_bytes().unwrap(),
+        urgent(2, 1, &[7; 50]).to_bytes().unwrap(),
+        reliable(3, b"go").to_bytes().unwrap(),
         Envelope::complete(
             addr(2),
             1,

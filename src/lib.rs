@@ -4,7 +4,8 @@
 //!
 //! Robots in direct range of each other exchange messages without a central server, with
 //! automatic peer discovery via heartbeats, and support for pluggable transport backends.
-//! Messages are not relayed between peers, and delivery is best effort.
+//! Messages are not relayed between peers. Delivery is best effort, unless you use
+//! [`send_reliable`](node::MeshNode::send_reliable).
 //!
 //! Nodes authenticate each other with certificates and encrypt all messages, using
 //! post-quantum cryptography; see [`security`].
@@ -14,7 +15,9 @@
 //! - **Peer-centric design**: All communication centers around peers that broadcast,
 //!   receive, and track each other using heartbeats
 //! - **Async from the ground up**: Built on Embassy for efficient async operation
-//! - **Protocol agnostic**: Start with ESP-NOW, or implement the `Transport` trait for others
+//! - **Protocol agnostic**: ESP-NOW and UDP, or implement the `Transport` trait for others
+//! - **Reliable when needed**: Messages can be confirmed and repeated, and urgent ones overtake
+//!   others
 //! - **Automatic fragmentation**: Large messages are transparently split and reassembled
 //! - **Testable**: Clean abstractions with mock implementations for easy testing
 //!
@@ -74,7 +77,7 @@
 //!
 //! The crate is `no_std` and needs a `critical-section` implementation and an
 //! `embassy-time` driver. On a desktop, enable
-//! the `std` feature. On an ESP32 with ESP-IDF, enable `esp-idf`, which also adds the ESP-NOW
+//! the `std` feature, and `udp` for a transport that works between computers. On an ESP32 with ESP-IDF, enable `esp-idf`, which also adds the ESP-NOW
 //! transport; `examples/esp32` is a complete program. Other embedded HALs usually provide both.
 //!
 //! ## Architecture
@@ -94,7 +97,7 @@
 //!           ┌──────────────────┼──────────────────┐
 //!           │                  │                  │
 //!    ┌──────┴──────┐   ┌───────┴──────┐   ┌──────┴──────┐
-//!    │  ESP-NOW    │   │    gRPC      │   │    Mock     │
+//!    │  ESP-NOW    │   │     UDP      │   │    Mock     │
 //!    │  Transport  │   │  Transport   │   │  Transport  │
 //!    └─────────────┘   └──────────────┘   └─────────────┘
 //! ```
@@ -111,6 +114,8 @@
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
+#[cfg(feature = "udp")]
+extern crate std;
 
 pub mod error;
 pub mod message;
@@ -126,9 +131,11 @@ pub mod transport;
 /// ```
 pub mod prelude {
     pub use crate::error::{Error, Result};
-    pub use crate::message::{Envelope, MeshMessage, MessageKind, SystemMessage};
-    pub use crate::node::{HeartbeatConfig, MeshNode, MeshNodeConfig, ReceivedMessage};
-    pub use crate::peer::{PeerInfo, PeerRegistry, PeerState};
+    pub use crate::message::{Envelope, MeshMessage, MessageKind, Priority, SystemMessage};
+    pub use crate::node::{
+        HeartbeatConfig, MeshNode, MeshNodeConfig, ReceivedMessage, ReliableConfig,
+    };
+    pub use crate::peer::{PeerEvent, PeerInfo, PeerRegistry, PeerState};
     pub use crate::security::{NodeIdentity, SecurityConfig, TrustAnchor};
     pub use crate::transport::{PeerAddress, Transport, TransportCapabilities};
 }

@@ -2,8 +2,22 @@
 #![allow(dead_code)]
 
 use r3l1nk_client::prelude::*;
+use r3l1nk_client::security::verify_certificate;
 use r3l1nk_client::transport::ReceivedData;
 use r3l1nk_client::transport::mock::{MockNetwork, MockTransport};
+
+#[allow(unused_macros)]
+macro_rules! fixture {
+    ($name:expr) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/",
+            $name,
+            ".der"
+        ))
+        .as_slice()
+    };
+}
 
 pub type Node = MeshNode<MockTransport>;
 
@@ -46,4 +60,77 @@ pub fn packet(from: PeerAddress, bytes: &[u8]) -> ReceivedData {
         payload: heapless::Vec::from_slice(bytes).unwrap(),
         rssi: None,
     }
+}
+
+/// 2030-01-01, within the validity of all test certificates.
+pub const NOW: u64 = 1_893_456_000;
+pub const YEAR: u64 = 31_557_600;
+
+pub fn random(buf: &mut [u8]) {
+    getrandom::fill(buf).unwrap();
+}
+
+pub fn identity(n: u8) -> NodeIdentity {
+    let (certificate, key) = match n {
+        1 => (fixture!("robot1.crt"), fixture!("robot1.key")),
+        2 => (fixture!("robot2.crt"), fixture!("robot2.key")),
+        _ => (fixture!("robot3.crt"), fixture!("robot3.key")),
+    };
+    NodeIdentity::from_der(certificate, key).unwrap()
+}
+
+pub fn ca() -> TrustAnchor {
+    TrustAnchor::from_der(fixture!("ca.crt")).unwrap()
+}
+
+pub fn security(n: u8) -> SecurityConfig {
+    SecurityConfig::new(identity(n), ca(), random, || Some(NOW))
+}
+
+pub fn secure_with(
+    net: &MockNetwork,
+    n: u8,
+    config: MeshNodeConfig,
+    security: SecurityConfig,
+) -> Node {
+    MeshNode::new(net.join(addr(n)), config, security).unwrap()
+}
+
+pub fn secure(net: &MockNetwork, n: u8) -> Node {
+    secure_with(net, n, quiet(), security(n))
+}
+
+/// Let time pass from `from` to `to` ms for all nodes, with heartbeats every second.
+pub async fn advance(nodes: &[&Node], from: u64, to: u64) {
+    for now in (from..to).step_by(50) {
+        for node in nodes {
+            if now % 1000 == 0 {
+                node.send_heartbeat(now).await.unwrap();
+            }
+            node.poll_security(now).await;
+        }
+        // Packets take a few rounds to go back and forth
+        for _ in 0..12 {
+            for node in nodes {
+                pump(node, now).await;
+            }
+        }
+    }
+}
+
+/// All events waiting at `node`.
+pub fn events(node: &Node) -> Vec<PeerEvent> {
+    std::iter::from_fn(|| node.try_next_event()).collect()
+}
+
+/// Serial number of a robot's certificate, as an operator would revoke it.
+pub fn serial(n: u8) -> Vec<u8> {
+    let certificate = match n {
+        1 => fixture!("robot1.crt"),
+        2 => fixture!("robot2.crt"),
+        _ => fixture!("robot3.crt"),
+    };
+    verify_certificate(certificate, &[ca()], &[], addr(n), NOW)
+        .unwrap()
+        .serial
 }

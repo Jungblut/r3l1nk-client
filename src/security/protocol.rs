@@ -12,6 +12,7 @@ use super::session::Session;
 use super::{Random, SecurityConfig, VerifiedCertificate, verify_certificate};
 use crate::error::{CertificateError, FragmentationError, Result, SecurityError};
 use crate::message::{Envelope, EnvelopeContent, MAX_FRAGMENT_DATA, MessageId};
+use crate::peer::PeerEvent;
 use crate::transport::PeerAddress;
 
 /// Concurrent handshakes; each needs up to about 20 KB of heap.
@@ -62,6 +63,8 @@ pub(crate) struct Output {
     pub opened: Option<(MessageId, EnvelopeContent)>,
     /// Peers we no longer talk to.
     pub released: Vec<PeerAddress>,
+    /// What to tell the application.
+    pub events: Vec<PeerEvent>,
 }
 
 pub(crate) struct Security {
@@ -131,7 +134,7 @@ impl Security {
     }
 
     /// Replace the revocation list and end sessions with revoked peers.
-    pub fn set_revoked(&mut self, serials: Vec<Vec<u8>>) -> Vec<PeerAddress> {
+    pub fn set_revoked(&mut self, serials: Vec<Vec<u8>>) -> Output {
         self.config.revoked_serials = serials;
         let revoked = &self.config.revoked_serials;
         let is_revoked = |s: &Session| revoked.iter().any(|r| same_serial(r, &s.serial));
@@ -144,13 +147,25 @@ impl Security {
             .map(|p| p.address)
             .collect();
         self.peers.retain(|p| !ended.contains(&p.address));
-        ended
+        Output {
+            events: ended.iter().copied().map(PeerEvent::SessionEnded).collect(),
+            released: ended,
+            ..Output::default()
+        }
     }
 
     /// Forget a peer.
-    pub fn remove(&mut self, peer: &PeerAddress) {
+    pub fn remove(&mut self, peer: &PeerAddress) -> Output {
+        let mut out = Output {
+            released: alloc::vec![*peer],
+            ..Output::default()
+        };
+        if self.is_authenticated(peer) {
+            out.events.push(PeerEvent::SessionEnded(*peer));
+        }
         self.peers.retain(|p| p.address != *peer);
         self.handshakes.retain(|h| h.peer != *peer);
+        out
     }
 
     /// Encrypt a message fragment for a peer.
@@ -228,6 +243,7 @@ impl Security {
             // Not authenticated. Accepting these would make everything else pointless.
             EnvelopeContent::Complete { .. }
             | EnvelopeContent::Fragment { .. }
+            | EnvelopeContent::Data { .. }
             | EnvelopeContent::Ack { .. } => {
                 log::debug!("Ignoring unauthenticated packet from {:?}", peer);
             }
@@ -263,6 +279,7 @@ impl Security {
             if expired || age >= rekey.saturating_mul(2) {
                 log::info!("Session with {:?} expired", peer.address);
                 out.released.push(peer.address);
+                out.events.push(PeerEvent::SessionEnded(peer.address));
                 return false;
             }
             if age >= rekey || session.needs_rekey() {
@@ -504,6 +521,12 @@ impl Security {
             Err(e) => {
                 log::warn!("Peer {:?} failed to authenticate: {:?}", peer, e);
                 self.backoff.push((peer, now + FAILURE_BACKOFF_MS));
+                let reason = match e {
+                    Failure::Certificate(e) => e,
+                    Failure::Malformed | Failure::Signature => SecurityError::HandshakeFailed,
+                };
+                out.events
+                    .push(PeerEvent::AuthenticationFailed { peer, reason });
             }
         }
     }
@@ -537,7 +560,9 @@ impl Security {
                 .filter(|&i| self.is_stale(&self.peers[i], now))
                 .min_by_key(|&i| self.peers[i].last_received);
             let Some(oldest) = oldest else { return };
-            out.released.push(self.peers.swap_remove(oldest).address);
+            let oldest = self.peers.swap_remove(oldest).address;
+            out.released.push(oldest);
+            out.events.push(PeerEvent::SessionEnded(oldest));
         }
         self.peers.push(Peer {
             address,
@@ -545,6 +570,7 @@ impl Security {
             previous: None,
             last_received: now,
         });
+        out.events.push(PeerEvent::Authenticated(address));
     }
 
     /// Show the initiator that we have the new keys, by using them.
