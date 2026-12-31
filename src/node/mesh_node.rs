@@ -335,8 +335,10 @@ impl<T: Transport> MeshNode<T> {
         let waiting = self.unconfirmed.add(destination, message_id);
         let give_up_at = Instant::now() + MAX_SEND_TIME;
         for attempt in 0..self.config.reliable.max_attempts.max(1) {
-            // The peer keeps the fragments it has, so every attempt fills gaps
-            for packet in &packets {
+            // The peer keeps the fragments it has, so every attempt fills gaps. Each starts at
+            // another fragment: if losses follow a pattern, they must not always hit the same.
+            let start = attempt as usize % packets.len();
+            for packet in packets[start..].iter().chain(&packets[..start]) {
                 if waiting.is_confirmed() {
                     break; // The confirmation of the last attempt was late
                 }

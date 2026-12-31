@@ -189,6 +189,7 @@ async fn reliable_and_encrypted_types_survive_a_lossy_network() {
     let b = secure_with(&net, 2, config(), security(2));
     let test = async {
         while a.next_event().await != PeerEvent::Authenticated(addr(2)) {}
+        // Regular losses can hit the same fragment again in every attempt
         let mut n = 0u32;
         net.set_filter(move |_| {
             n += 1;
