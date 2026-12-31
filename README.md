@@ -4,11 +4,18 @@ Messages are not relayed between peers.
 
 `cargo test` runs everything, including the integration tests in `tests/`.
 
+## Examples
+
+- [`examples/esp32`](examples/esp32): robots that find each other over ESP-NOW.
+
 ## Security
 
 Nodes created with `MeshNode::new` authenticate each other with X.509 certificates
 (ML-DSA-44), agree on keys with ML-KEM-768, and encrypt every packet with ChaCha20-Poly1305.
 Nodes created with `MeshNode::new_insecure` trust everyone in range.
+
+`examples/esp32` is a complete program for ESP32 chips, including a script that issues a
+certificate for each robot.
 
 `tests/fixtures/generate.sh` shows how to issue certificates with OpenSSL 3.5 or newer. Each
 certificate names the robot's radio address, e.g. `subjectAltName=URI:r3l1nk:a1b2c3d4e5f6`.

@@ -1,0 +1,4 @@
+[toolchain]
+# Some later versions (e.g. 2026-12-30) can't build std for ESP-IDF
+channel = "nightly-2026-10-01"
+components = ["rust-src", "rustfmt"] # esp-idf-sys needs rustfmt

@@ -73,8 +73,9 @@
 //! ## Platform support
 //!
 //! The crate is `no_std` and needs a `critical-section` implementation and an
-//! `embassy-time` driver. Embedded HALs usually provide both. On a desktop, enable the
-//! `std` feature.
+//! `embassy-time` driver. On a desktop, enable
+//! the `std` feature. On an ESP32 with ESP-IDF, enable `esp-idf`, which also adds the ESP-NOW
+//! transport; `examples/esp32` is a complete program. Other embedded HALs usually provide both.
 //!
 //! ## Architecture
 //!

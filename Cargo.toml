@@ -13,8 +13,9 @@ categories = ["network-programming", "embedded"]
 
 [features]
 default = []
-# Enable ESP-IDF transport implementation
-esp-idf = ["dep:esp-idf-svc"]
+# ESP-NOW transport for ESP32 chips. Includes the critical-section and
+# embassy-time implementations of ESP-IDF.
+esp-idf = ["dep:esp-idf-svc", "embassy-time/generic-queue-64"]
 # Host support: provides the critical-section and embassy-time implementations
 # that an embedded HAL would otherwise supply. Do not enable on a microcontroller.
 std = ["critical-section/std", "embassy-time/std", "embassy-time/generic-queue-64"]
