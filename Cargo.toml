@@ -20,7 +20,7 @@ esp-idf = ["dep:esp-idf-svc", "embassy-time/generic-queue-64"]
 # that an embedded HAL would otherwise supply. Do not enable on a microcontroller.
 std = ["critical-section/std", "embassy-time/std", "embassy-time/generic-queue-64"]
 # UDP transport for computers. Needs the standard library, but not the `std` feature.
-udp = []
+udp = ["dep:socket2"]
 # Authentication with much less stack, for small microcontrollers. Needs a C compiler. See the
 # documentation of the `security` module.
 low-memory = ["dep:mldsa-native", "dep:mlkem-native"]
@@ -54,6 +54,9 @@ zeroize = { version = "1", default-features = false, features = ["alloc"] }
 # Optional: C implementations of the same algorithms
 mldsa-native = { version = "0.1", optional = true, default-features = false, features = ["mldsa44", "keygen", "sign", "verify"] }
 mlkem-native = { version = "0.1", optional = true, default-features = false, features = ["mlkem768", "keygen", "encapsulate", "decapsulate"] }
+
+# Optional: lets several programs on one computer share the port for discovery
+socket2 = { version = "0.6", optional = true, features = ["all"] }
 
 # Optional: ESP-IDF dependencies
 esp-idf-svc = { version = "0.54", optional = true, default-features = false, features = ["alloc", "critical-section", "embassy-sync", "embassy-time-driver"] }

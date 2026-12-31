@@ -1,7 +1,7 @@
 //! The complete protocol over real sockets, on the loopback interface.
 mod common;
 
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -9,7 +9,7 @@ use std::time::Duration;
 use common::{addr, pattern, quiet, security};
 use r3l1nk_client::error::{CertificateError, Error, SecurityError, TransportError};
 use r3l1nk_client::prelude::*;
-use r3l1nk_client::transport::udp::UdpTransport;
+use r3l1nk_client::transport::udp::{Discovery, UdpTransport};
 use tokio::time::{sleep, timeout};
 
 const ANY_PORT: &str = "127.0.0.1:0";
@@ -381,4 +381,91 @@ async fn works_over_ipv6() {
         assert_eq!(b.receive().await.unwrap().payload, pattern(2000));
     })
     .await;
+}
+
+/// Discovery on the loopback interface, so that tests don't talk to the network. Every test
+/// needs its own port, to not find the nodes of others.
+fn local_discovery(port: u16) -> Discovery {
+    let default = Discovery::default();
+    Discovery {
+        group: SocketAddrV4::new(*default.group.ip(), port),
+        interface: Ipv4Addr::LOCALHOST,
+        ..default
+    }
+}
+
+fn discover(n: u8, port: u16) -> UdpTransport {
+    UdpTransport::discover(addr(n), local_discovery(port)).unwrap()
+}
+
+#[tokio::test]
+async fn nodes_find_each_other_without_configuration() {
+    let [a, b, c] = [1, 2, 3].map(|n| node(n, discover(n, 17_313)));
+    let test = async {
+        let mut found = Vec::new();
+        while found.len() < 2 {
+            if let PeerEvent::Authenticated(peer) = a.next_event().await {
+                found.push(peer);
+            }
+        }
+        // Direct messages reach the right one, although they share a port for discovery
+        for (peer, n) in [(&b, 2), (&c, 3)] {
+            a.send_reliable(addr(n), &[n; 5000]).await.unwrap();
+            assert_eq!(peer.receive().await.unwrap().payload, [n; 5000]);
+        }
+        assert!(b.try_receive().is_none() && c.try_receive().is_none());
+    };
+    with_running(&a, &b, async {
+        tokio::select! {
+            _ = test => {}
+            _ = c.run() => unreachable!(),
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn plain_nodes_get_each_broadcast_once() {
+    let [a, b] = [1, 2].map(|n| MeshNode::new_insecure(discover(n, 17_314), config()));
+    with_running(&a, &b, async {
+        while a.next_event().await != PeerEvent::Discovered(addr(2)) {}
+        for i in 0..10 {
+            a.broadcast(&[i]).await.unwrap();
+            assert_eq!(b.receive().await.unwrap().payload, [i]);
+        }
+        sleep(Duration::from_millis(50)).await;
+        assert!(a.try_receive().is_none() && b.try_receive().is_none());
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn groups_are_separate() {
+    let a = discover(1, 17_315);
+    let other_port = discover(2, 17_316);
+    let mut discovery = local_discovery(17_315);
+    discovery.group.set_ip(Ipv4Addr::new(239, 255, 73, 14));
+    let other_group = UdpTransport::discover(addr(3), discovery).unwrap();
+    for other in [&other_port, &other_group] {
+        other.broadcast(b"other fleet").await.unwrap();
+    }
+    sleep(Duration::from_millis(100)).await;
+    assert!(a.try_receive().is_none());
+    discover(4, 17_315).broadcast(b"same").await.unwrap();
+    assert_eq!(receive(&a).await, (addr(4), b"same".to_vec()));
+}
+
+#[tokio::test]
+async fn restarted_program_is_found_again() {
+    let a = node(1, discover(1, 17_317));
+    for round in 0..2u8 {
+        // Gets another port each time
+        let b = node(2, discover(2, 17_317));
+        with_running(&a, &b, async {
+            authenticated(&b, 1).await;
+            b.send_reliable(addr(1), &[round]).await.unwrap();
+            assert_eq!(a.receive().await.unwrap().payload, [round]);
+        })
+        .await;
+    }
 }

@@ -10,19 +10,24 @@
 //!
 //! ```no_run
 //! use r3l1nk_client::prelude::*;
-//! use r3l1nk_client::transport::udp::UdpTransport;
+//! use r3l1nk_client::transport::udp::{Discovery, UdpTransport};
 //!
 //! # fn main() -> Result<()> {
 //! let address = PeerAddress::new(&[2, 0, 0, 0, 0, 1]).unwrap();
-//! // All robots in the local network, on the same port
-//! let everyone = ["192.168.1.255:7313".parse().unwrap()];
-//! let transport = UdpTransport::bind(address, "0.0.0.0:7313", &everyone)?;
+//! // Finds all robots in the local network, and other programs on this computer
+//! let transport = UdpTransport::discover(address, Discovery::default())?;
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! Where multicast doesn't work, as in some guest and company networks, use
+//! [`UdpTransport::bind`] with the addresses of the peers.
+//!
+//! Firewalls have to let UDP packets in: to port 7313 for discovery, and to the port in
+//! [`Discovery::port`] for everything else.
 
 use std::io::ErrorKind;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, ToSocketAddrs, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -31,6 +36,7 @@ use std::vec::Vec;
 
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Channel;
+use socket2::{Domain, Protocol, Socket, Type};
 
 use super::{MAX_ADDRESS_LEN, PeerAddress, ReceivedData, Transport, TransportCapabilities};
 use crate::error::{Error, Result, TransportError};
@@ -55,6 +61,31 @@ const STOP_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Pause after an error, so a broken network doesn't keep the thread busy.
 const ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
+/// How [`UdpTransport::discover`] finds peers.
+#[derive(Debug, Clone, Copy)]
+pub struct Discovery {
+    /// Multicast group and port where peers find each other. Must be the same for all; use
+    /// different ones to keep fleets apart.
+    pub group: SocketAddrV4,
+    /// IP address of the network interface to use, or `0.0.0.0` to let the system choose.
+    pub interface: Ipv4Addr,
+    /// Port for messages to this node, or 0 to let the system choose. Must not be the port of
+    /// the group. Only set this if a firewall needs to know it.
+    pub port: u16,
+}
+
+impl Default for Discovery {
+    /// Group 239.255.73.13 and port 7313, on the default interface.
+    fn default() -> Self {
+        Self {
+            // From the range for private use within a site
+            group: SocketAddrV4::new(Ipv4Addr::new(239, 255, 73, 13), 7313),
+            interface: Ipv4Addr::UNSPECIFIED,
+            port: 0,
+        }
+    }
+}
 
 /// Where a peer was last heard.
 struct Location {
@@ -84,6 +115,49 @@ pub struct UdpTransport {
 }
 
 impl UdpTransport {
+    /// Find peers in the local network by multicast, without knowing their IP addresses.
+    ///
+    /// `address` is our own peer address; with security, the one in our certificate.
+    /// Several nodes can run on the same computer. Routers don't forward the multicast
+    /// packets, so only peers in the same network are found.
+    pub fn discover(address: PeerAddress, discovery: Discovery) -> Result<Self> {
+        let Discovery {
+            group,
+            interface,
+            port,
+        } = discovery;
+        // All nodes on this computer share the port of the group. Only one of them would get a
+        // packet to that port and our IP address, so everything else uses a port of our own.
+        let shared = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(error)?;
+        shared.set_reuse_address(true).map_err(error)?;
+        #[cfg(all(unix, not(target_os = "espidf")))]
+        shared.set_reuse_port(true).map_err(error)?;
+        // Otherwise we get packets for all groups that other programs have joined on this port.
+        // Not possible on Windows.
+        let filter = if cfg!(all(unix, not(target_os = "espidf"))) {
+            *group.ip()
+        } else {
+            Ipv4Addr::UNSPECIFIED
+        };
+        shared
+            .bind(&SocketAddrV4::new(filter, group.port()).into())
+            .map_err(error)?;
+        shared
+            .join_multicast_v4(group.ip(), &interface)
+            .map_err(error)?;
+
+        let own = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP)).map_err(error)?;
+        own.set_multicast_if_v4(&interface).map_err(error)?;
+        own.set_multicast_loop_v4(true).map_err(error)?;
+        own.bind(&SocketAddrV4::new(interface, port).into())
+            .map_err(error)?;
+
+        let transport = Self::start(address, own.into(), &[group.into()])?;
+        // Not joined on drop: it can't be woken reliably, and doesn't block the port
+        transport.inner.clone().listen(shared.into())?;
+        Ok(transport)
+    }
+
     /// Open a socket, and receive from it in a background thread.
     ///
     /// `address` is our own peer address; with security, the one in our certificate.
@@ -97,10 +171,12 @@ impl UdpTransport {
         broadcast_to: &[SocketAddr],
     ) -> Result<Self> {
         let socket = UdpSocket::bind(local).map_err(error)?;
+        Self::start(address, socket, broadcast_to)
+    }
+
+    fn start(address: PeerAddress, socket: UdpSocket, broadcast_to: &[SocketAddr]) -> Result<Self> {
         socket.set_broadcast(true).map_err(error)?;
-        socket
-            .set_read_timeout(Some(STOP_INTERVAL))
-            .map_err(error)?;
+        let receiver = socket.try_clone().map_err(error)?;
         let inner = Arc::new(Inner {
             address,
             socket,
@@ -108,11 +184,7 @@ impl UdpTransport {
             received: Channel::new(),
             stop: AtomicBool::new(false),
         });
-        let receiver = inner.clone();
-        let thread = std::thread::Builder::new()
-            .name("r3l1nk-udp".into())
-            .spawn(move || receiver.receive_loop())
-            .map_err(error)?;
+        let thread = inner.clone().listen(receiver)?;
         Ok(Self {
             inner,
             broadcast_to: broadcast_to.to_vec(),
@@ -157,11 +229,22 @@ impl Inner {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn receive_loop(&self) {
+    /// Receive from a socket in a background thread.
+    fn listen(self: Arc<Self>, socket: UdpSocket) -> Result<JoinHandle<()>> {
+        socket
+            .set_read_timeout(Some(STOP_INTERVAL))
+            .map_err(error)?;
+        std::thread::Builder::new()
+            .name("r3l1nk-udp".into())
+            .spawn(move || self.receive_loop(&socket))
+            .map_err(error)
+    }
+
+    fn receive_loop(&self, socket: &UdpSocket) {
         // One byte more than allowed, to recognise datagrams that are too long
         let mut buffer = [0; MAGIC.len() + 1 + MAX_ADDRESS_LEN + MTU + 1];
         while !self.stop.load(Ordering::SeqCst) {
-            let (len, from) = match self.socket.recv_from(&mut buffer) {
+            let (len, from) = match socket.recv_from(&mut buffer) {
                 Ok(received) => received,
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     continue;

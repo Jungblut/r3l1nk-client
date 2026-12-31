@@ -1451,6 +1451,7 @@ dependencies = [
  "rand_core",
  "serde",
  "sha2",
+ "socket2",
  "tokio",
  "x509-cert",
  "zeroize",
